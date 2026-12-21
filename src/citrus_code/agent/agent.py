@@ -25,7 +25,7 @@ from .events import (
     MessageAcceptedEvent,
 )
 from .hooks import AgentHooks
-from .loop import agent_loop
+from .loop import BackgroundWork, agent_loop
 from .message_queue import (
     PendingMessageQueue,
     QueueMode,
@@ -48,6 +48,7 @@ class Agent:
         steering_mode: QueueMode = "one-at-a-time",
         follow_up_mode: QueueMode = "one-at-a-time",
         prepare_context: Optional[ContextPreparer] = None,
+        background: Optional[BackgroundWork] = None,
     ) -> None:
         if max_turns is not None and max_turns < 1:
             raise ValueError("max_turns must be at least 1")
@@ -59,6 +60,7 @@ class Agent:
         self._max_turns = max_turns
         self._hooks = hooks
         self._prepare_context = prepare_context
+        self._background = background
 
         self._abort_signal: Optional[AbortSignal] = None
 
@@ -98,6 +100,8 @@ class Agent:
         message = self._create_user_message(text)
 
         self._steering_queue.enqueue(message)
+        if self._background is not None:
+            self._background.wake()
 
 
     def replace_messages(
@@ -201,10 +205,18 @@ class Agent:
                     self._follow_up_queue.drain
                 ),
                 prepare_context=self._prepare_context,
+                background=self._background,
             )
 
             async with aclosing(stream):
                 async for event in stream:
+                    if isinstance(event, AgentEndEvent) and self._background is not None and self._background.pending():
+                        await self._background.close()
+                        for message in self._background.drain():
+                            event.messages.append(message)
+                            accepted = MessageAcceptedEvent(source="background", message=message)
+                            self._apply_event(accepted)
+                            yield accepted
                     self._apply_event(event)
                     yield event
 
@@ -215,6 +227,9 @@ class Agent:
             raise
 
         finally:
+            if self._background is not None and self._background.pending():
+                await self._background.close()
+                self._background.drain()
             self._abort_signal = None
             self.state.is_running = False
             self.state.current_response = None

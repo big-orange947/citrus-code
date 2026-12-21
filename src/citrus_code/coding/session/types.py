@@ -1,7 +1,7 @@
 from typing import Optional, Union
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ...ai.types import Message
 
@@ -17,7 +17,7 @@ class SessionRecord(BaseModel):
 class SessionHeader(SessionRecord):
     type: Literal["session"] = "session"
 
-    version: Literal[1] = 1
+    version: Literal[1, 2] = 2
 
     id: str = Field(min_length=1)
     timestamp: int = Field(ge=0)
@@ -45,6 +45,7 @@ class CompactionEntry(SessionEntryBase):
     type: Literal["compaction"] = "compaction"
     summary: str = Field(min_length=1)
     retained_entry_ids: list[str] = Field(alias="retainedEntryIds", min_length=1)
+    truncated_sources: dict[str, str] = Field(default_factory=dict, alias="truncatedSources")
     tokens_before: int = Field(alias="tokensBefore", ge=0)
     tokens_after: int = Field(alias="tokensAfter", ge=0)
 
@@ -70,6 +71,23 @@ class ModelChangeEntry(SessionEntryBase):
     )
 
 
+class RuntimeEntry(SessionEntryBase):
+    """Durable task or tool execution boundary, excluded from model messages."""
+
+    type: Literal["runtime"] = "runtime"
+    kind: Literal["tool_intent", "task_end"]
+    call_id: Optional[str] = Field(default=None, alias="callId")
+    reason: Optional[Literal["stop", "length", "error", "aborted", "max_turns", "interrupted"]] = None
+
+    @model_validator(mode="after")
+    def validate_fields(self) -> "RuntimeEntry":
+        if self.kind == "tool_intent" and (not self.call_id or self.reason is not None):
+            raise ValueError("Invalid tool intent")
+        if self.kind == "task_end" and (self.call_id is not None or self.reason is None):
+            raise ValueError("Invalid task end")
+        return self
+
+
 class SessionCursorEntry(SessionRecord):
     """Persist the selected branch tip without creating a new tree node."""
 
@@ -79,13 +97,13 @@ class SessionCursorEntry(SessionRecord):
 
 
 SessionEntry = Annotated[
-    Union[SessionMessageEntry, ModelChangeEntry, CompactionEntry],
+    Union[SessionMessageEntry, ModelChangeEntry, CompactionEntry, RuntimeEntry],
     Field(discriminator="type"),
 ]
 
 
 SessionLogEntry = Annotated[
-    Union[SessionMessageEntry, ModelChangeEntry, CompactionEntry, SessionCursorEntry],
+    Union[SessionMessageEntry, ModelChangeEntry, CompactionEntry, RuntimeEntry, SessionCursorEntry],
     Field(discriminator="type"),
 ]
 
@@ -96,6 +114,7 @@ SessionFileEntry = Annotated[
         SessionMessageEntry,
         ModelChangeEntry,
         CompactionEntry,
+        RuntimeEntry,
         SessionCursorEntry,
     ],
     Field(discriminator="type"),

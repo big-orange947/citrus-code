@@ -48,6 +48,15 @@ class UserMessage(BaseModel):
     timestamp: int
 
 
+class NotificationMessage(BaseModel):
+    """Runtime data kept distinct from human input in the local transcript."""
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["notification"] = "notification"
+    source_id: str
+    content: str
+    timestamp: int
+
+
 class ToolResultMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -103,7 +112,7 @@ class AssistantMessage(BaseModel):
 
 
 Message = Annotated[
-    Union[SystemMessage, UserMessage, AssistantMessage, ToolResultMessage],
+    Union[SystemMessage, UserMessage, AssistantMessage, ToolResultMessage, NotificationMessage],
     Field(discriminator="role"),
 ]
 

@@ -45,6 +45,18 @@ class ToolRunner:
 
         return definitions
 
+    def can_run_parallel(self, call: ToolCall) -> bool:
+        tool = self._tools.get(call.name)
+        return getattr(tool, "parallel_safe", False) is True
+
+    def available_definitions(self, definitions: list[ToolDefinition]) -> list[ToolDefinition]:
+        visible = []
+        for definition in definitions:
+            check = getattr(self._tools.get(definition.name), "is_available", None)
+            if check is None or check():
+                visible.append(definition)
+        return visible
+
     async def execute(
         self,
         call: ToolCall,
@@ -105,7 +117,7 @@ class ToolRunner:
 
                 content = execution.content
                 details = execution.details
-                is_error = False
+                is_error = execution.is_error
 
             except Exception as exc:
                 error_type = type(exc).__name__

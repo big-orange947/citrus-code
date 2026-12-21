@@ -127,7 +127,7 @@ def example_settings() -> dict[str, JsonValue]:
                 "name": "DeepSeek", "api": "chat-completions",
                 "base_url": "https://api.deepseek.com", "api_key": "",
                 "extra_body": {"thinking": {"type": "enabled"}, "reasoning_effort": "max"},
-                "models": [{"id": "deepseek-flash", "name": "DeepSeek V4.1 Flash", "supports_images": True}],
+                "models": [{"id": "deepseek-flash", "name": "DeepSeek V4.1 Flash", "max_output_tokens": 131072, "supports_images": True}],
             },
         },
     }

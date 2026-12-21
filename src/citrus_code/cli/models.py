@@ -42,6 +42,7 @@ class ModelController:
         self.skills = skills
         self.settings = store.load()
         self.effort = "max"
+        self.memory_snapshot = ""
 
     def effort_for(self, model: ModelSpec) -> Optional[str]:
         if (model.api == "chat-completions" and urlsplit(model.base_url).hostname == "api.deepseek.com"
@@ -107,7 +108,7 @@ class ModelController:
         base = SystemPromptHooks(build_system_prompt(
             self.cwd, self.tool_names, self.context_files,
             model_id=f"{model.provider}/{model.id}", supports_images=model.supports_images,
-        ))
+        ) + self.memory_snapshot)
         return SkillHooks(base, self.skills) if self.skills is not None else base
 
     def select(self, reference: str, session: CodingSession) -> ModelSpec:

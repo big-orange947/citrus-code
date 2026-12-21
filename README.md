@@ -22,6 +22,8 @@
 
 > 当前已实现模型调用层、Agent 主循环、Hooks、coding 工具、会话保存与恢复、Markdown CLI、文件配置、多供应商、Skill、MCP，以及上下文压缩。项目持续开发中，部分功能仍需进一步真实模型和交互验证。
 
+> 仓库正在准备 1.3.0，新增后台子智能体、共享目录并行开发与 Git 工作树隔离，改进中断恢复体验。参阅[子智能体使用指南](docs/subagents.md)和 [Subagent 技术设计与架构](docs/subagent-architecture.md)。
+
 ## 学习目标与设计思路
 
 - **模型接入与 Agent 运行时分开。** Provider 处理具体服务的协议，运行时使用统一的消息和事件。
@@ -57,8 +59,9 @@ Windows 交互界面使用独立终端屏幕；可用鼠标滚轮或 PgUp/PgDn �
 | 多供应商 | 通用 OpenAI 兼容协议、Anthropic Messages 原生协议；支持自定义中转地址、认证和请求参数 |
 | 模型配置 | 全局/项目 JSON 配置，`--config`、`--init-config`、`/model` 选择与重新加载，切换记录随会话保存 |
 | 扩展 | 本地 Skill 发现与 `@` 引用，MCP 服务与工具管理（MCP 需要 Python 3.10+） |
+| [柑橘伙伴](docs/subagents.md) | 最多 5 个子智能体并行调研、分文件开发或执行固定检查，支持范围冲突检测与子会话结果恢复（源码中的 1.3.0） |
 | 工具调用解析 | 按索引拼接多个工具调用的参数，转换成统一工具事件 |
-| 生成截断处理 | 默认输出上限 32,768 tokens；回复被截断时不执行该回复中的工具调用 |
+| 生成截断处理 | CLI 默认输出预算 131,072 tokens，实际受模型配置限制；回复被截断时不执行该回复中的工具调用 |
 | 完整回答接口 | `complete()` 消费事件流并返回最终助手消息 |
 | 工具接口 | 区分模型可见的工具定义与 Python 执行实现 |
 | Agent 运行时 | 模型与工具循环、连续对话状态、流式事件、可选轮数限制 |
@@ -179,6 +182,9 @@ uv run citrus --resume
 | --- | --- |
 | 查看帮助 | `/help` |
 | 查看运行状态和上下文估计 | `/status` |
+| 查看柑橘伙伴、打开详情或取消任务 | `/agents`、`/agents 编号`、`/agents cancel 编号` |
+| 给指定伙伴追加要求 | `/agents send 编号 消息` |
+| 预览或应用隔离任务的补丁 | `/agents diff 编号`、`/agents apply 编号` |
 | 选择模型或重新读取配置 | `/model`、`/model reload` |
 | 设置 DeepSeek 思考强度 | `/effort`、`/effort low`、`/effort high`、`/effort max` |
 | 查看和管理扩展 | `/skill`、`/mcp` |
@@ -225,13 +231,13 @@ citrus --cwd "D:\project\poirot"
 
 ## 生成较大文件
 
-1M 上下文窗口与单次输出上限是两个限制。`write` 的文件正文、`edit` 的替换内容也占用模型输出预算。CLI 默认每次最多输出 32,768 tokens，可在模型服务允许的范围内调整：
+1M 上下文窗口与单次输出上限是两个限制。思考内容、`write` 的文件正文和 `edit` 的替换内容也占用模型输出预算。CLI 默认预算为 131,072 tokens，实际取 CLI 参数与模型配置 `max_output_tokens` 中较小的值；请按服务商允许的范围设置：
 
 ```powershell
-citrus --cwd "D:\project\poirot" --max-output-tokens 65536
+citrus --cwd "D:\project\poirot" --max-output-tokens 131072
 
 # 恢复会话时也可调整
-citrus --cwd "D:\project\poirot" --resume latest --max-output-tokens 65536
+citrus --cwd "D:\project\poirot" --resume latest --max-output-tokens 131072
 ```
 
 模型以 `length` 结束时，界面显示“回复被截断”。该回复中的整批工具调用都不会执行，历史中记录截断诊断；此前已完成的调用不受影响。程序不自动补全残缺 JSON 或重复请求。可以继续会话，让模型先创建文件骨架，再分批编辑。详见 [截断处理](https://github.com/big-orange947/citrus-code/blob/main/docs/cli.md#生成较大文件与回复截断)。

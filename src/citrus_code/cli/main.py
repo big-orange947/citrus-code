@@ -1,12 +1,12 @@
 """Parse CLI options and assemble providers, tools, storage, and terminal UI."""
-from typing import Optional
+from typing import Optional, Union
 
 import argparse
 import asyncio
 import os
 import sys
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,13 +16,20 @@ from ..ai.providers.fake import FakeProvider
 from ..coding.coding_session import CodingSession
 from ..coding.project_context import load_project_context
 from ..coding.session import SessionManager
-from ..coding.session.recovery import recover_pending_tools
+from ..coding.session.recovery import recover_interrupted_task, recover_pending_tools
 from ..coding.extensions import ExtensionPreferences
 from ..coding.mcp import MCPManager
 from ..coding.skills import SkillManager
-from ..coding.tools import READ_ONLY_TOOLS, create_tools
+from ..coding.memory import MemoryStore, RecallTool, RememberTool, MARKER, END_MARKER
+from ..coding.memory_review import MemoryReview
+from ..ai.types import SystemMessage
+from ..coding.subagent import DelegateTool
+from ..coding.agent_control import AgentControlTool
+from ..coding.tools import READ_ONLY_TOOLS
+from ..coding.workspace import SharedWorkspace
 from ..settings import SettingsStore
 from .models import ModelController
+from .process_guard import supervise_cli_processes
 from .prompts import build_system_prompt
 from .render import Console
 from .session_files import (
@@ -32,8 +39,9 @@ from .session_files import (
     save_settings,
     session_lease,
     session_paths,
+    recent_sessions,
 )
-from .terminal import InteractiveTerminal, cancel_on_sigint, run_turn
+from .terminal import InteractiveTerminal, ResumeRequest, cancel_on_sigint, run_turn
 
 
 @dataclass(frozen=True)
@@ -54,6 +62,7 @@ class Options:
     config: Optional[Path]
     init_config: bool
     provider: Optional[str]
+    continue_after_resume: bool = False
 
 
 def positive_integer(value: str) -> int:
@@ -82,8 +91,8 @@ def parse_options(argv: Optional[list[str]]) -> Options:
     parser.add_argument("--init-config", action="store_true", help="创建示例模型配置后退出；不覆盖已有文件")
     parser.add_argument("--max-turns", type=positive_integer, help="本次运行的模型调用轮数上限，默认不限制")
     parser.add_argument(
-        "--max-output-tokens", type=positive_integer, default=32768,
-        help="每次模型调用的输出上限，默认 32768；工具参数和文件正文也计入",
+        "--max-output-tokens", type=positive_integer, default=131072,
+        help="每次模型调用的输出上限，默认 131072，仍受模型配置上限约束；思考和工具参数也计入",
     )
     parser.add_argument(
         "--model-timeout", type=positive_integer, default=300,
@@ -135,7 +144,7 @@ def list_sessions(directory: Path) -> None:
         print(f"{modified}  {path}")
 
 
-async def run_application(options: Options) -> int:
+async def _run_application_once(options: Options) -> Union[int, ResumeRequest]:
     launch_cwd = (options.cwd or Path.cwd()).expanduser().resolve()
     if not launch_cwd.is_dir():
         raise NotADirectoryError(f"工作目录不存在：{launch_cwd}")
@@ -156,6 +165,8 @@ async def run_application(options: Options) -> int:
     if options.sessions:
         list_sessions(directory)
         return 0
+
+    recent = recent_sessions(directory) if options.resume is None and options.prompt is None else []
 
     console = Console(options.verbose, max_output_tokens=options.max_output_tokens)
     async with AsyncExitStack() as resources:
@@ -225,42 +236,80 @@ async def run_application(options: Options) -> int:
             model = models.resolve(reference, provider_id=options.provider)
         provider = models.provider(model)
 
+        memory = MemoryStore(cwd, sessions=path.parent)
+        if options.resume is None:
+            snapshot = memory.snapshot()
+            models.memory_snapshot = MARKER + snapshot + END_MARKER
+        else:
+            for message in context.messages:
+                if isinstance(message, SystemMessage) and isinstance(message.content, str) and MARKER in message.content:
+                    models.memory_snapshot = MARKER + message.content.split(MARKER, 1)[1].rsplit(END_MARKER, 1)[0] + END_MARKER
+                    break
+
         if context.provider is not None and (
             context.provider != model.provider or context.model_id != model.id
         ):
             raise ValueError("恢复时先使用会话记录的模型；进入 CLI 后可通过 /model 切换。")
-        builtin_tools = create_tools(cwd, settings.tools)
+        workspace = SharedWorkspace(cwd, settings.tools)
+        builtin_tools = workspace.tools()
+        builtin_tools.extend([RecallTool(memory), RecallTool(memory, sessions=True)])
+        if set(settings.tools) != set(READ_ONLY_TOOLS):
+            builtin_tools.append(RememberTool(memory, manager))
         tools = builtin_tools + mcp.tools
         system_prompt = build_system_prompt(
             cwd, settings.tools, context_files,
             model_id=f"{model.provider}/{model.id}", supports_images=model.supports_images,
-        )
+        ) + models.memory_snapshot
         if options.resume is None:
             manager.save(path)
             save_settings(path, settings)
 
         recovered = recover_pending_tools(manager)
+        interrupted = recover_interrupted_task(manager) if options.resume is not None else False
         session = CodingSession(
             provider=provider, model=model, tools=tools, session_manager=manager,
             system_prompt=system_prompt,
             hooks=models.hooks(model),
             options=models.options(model),
             max_turns=options.max_turns,
+            workspace=workspace,
         )
+        if not fake:
+            session.memory_review = MemoryReview(session)
+            resources.push_async_callback(session.memory_review.close)
+            if options.resume is not None:
+                session.memory_review.schedule()
+        session.subagents.listener = console.child_changed
+        builtin_tools.extend([DelegateTool(session, cwd, context_files), AgentControlTool(session.subagents)])
+        session.replace_tools(builtin_tools + mcp.tools)
         console.set_model(model, models.options(model).max_output_tokens)
+        current_task = manager.current_task()
+        if current_task is not None and current_task[1] == "interrupted":
+            resume_hint = "任务已中断，输入 /continue 继续。"
+        elif recent and recent[0].task_status in ("running", "interrupted"):
+            resume_hint = "发现未完成任务，输入 /continue 继续。"
+        else:
+            resume_hint = ""
         console.welcome(
             cwd, model,
             fake=fake, resumed=options.resume is not None, interactive=options.prompt is None,
+            resume_hint=resume_hint,
         )
         if recovered:
-            console.note(f"[恢复] 为 {recovered} 个缺少结果的工具调用补充了执行状态未知记录。")
+            console.note(f"[恢复] 已处理 {recovered} 个缺少结果的工具调用，请检查恢复内容。")
+        if interrupted:
+            console.note("[恢复] 上次任务中断；请检查实际状态后继续。")
+        if current_task is not None and current_task[1] == "interrupted":
+            console.note("输入 /history 查看对话，或输入 /continue 继续中断任务。")
+        if recent and recent[0].task_status in ("running", "interrupted"):
+            console.note("发现未完成或已中断的会话。输入 /continue 继续。")
+        if options.resume is not None and manager.header.version == 1:
+            console.note("[恢复] 旧版会话继续使用原格式，不记录任务状态和工具执行意图。")
         for diagnostic in skills.diagnostics:
             console.note(f"[Skill] {diagnostic}")
         for name, status in mcp.status.items():
             if status.startswith("连接失败"):
                 console.note(f"[MCP] {name}：{status}；可用 /mcp reload 重试。")
-        if options.resume is not None and options.prompt is None:
-            console.history(session, limit=4)
         if options.prompt is not None:
             with cancel_on_sigint(session, console):
                 outcome = await run_turn(
@@ -269,12 +318,27 @@ async def run_application(options: Options) -> int:
             return outcome.exit_code
         return await InteractiveTerminal(
             session, console, models=models, skills=skills, mcp=mcp, builtin_tools=builtin_tools,
+            restore_transcript=options.resume is not None,
+            continue_after_resume=options.continue_after_resume,
         ).run()
+
+
+async def run_application(options: Options) -> int:
+    while True:
+        result = await _run_application_once(options)
+        if isinstance(result, ResumeRequest):
+            options = replace(options, resume=str(result.path), continue_after_resume=result.continue_task)
+            continue
+        return result
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     try:
         options = parse_options(argv)
+        try:
+            supervise_cli_processes()
+        except OSError as exc:
+            print(f"citrus: 无法启用 Windows 进程监管，强制退出时可能残留外部进程：{exc}", file=sys.stderr)
         return asyncio.run(run_application(options))
     except KeyboardInterrupt:
         return 130

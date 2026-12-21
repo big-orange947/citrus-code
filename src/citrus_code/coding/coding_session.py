@@ -1,4 +1,5 @@
 from typing import Optional
+import asyncio
 import time
 
 from collections.abc import AsyncGenerator
@@ -16,17 +17,23 @@ from ..ai.types import (
     ToolResultMessage,
 )
 from .session import SessionManager
+from .subagent_manager import MAX_SUBAGENTS, SubagentManager, child_notification
+from .workspace import ProtectedTool, SharedWorkspace
+from .progress import ProgressTool
 from .compaction import CompactionController
+from .compaction.recall import ToolResultRecall
 
 from .history import get_pending_tool_calls
 
 from ..agent.events import (
     AgentEvent,
     AgentStartEvent,
+    AgentEndEvent,
     AssistantMessageCommittedEvent,
     ContextCompactedEvent,
     MessageAcceptedEvent,
     ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
 )
 
 class CodingSession:
@@ -41,6 +48,7 @@ class CodingSession:
         max_turns: Optional[int] = None,
         hooks: Optional[AgentHooks] = None,
         auto_compact: bool = True,
+        workspace: Optional[SharedWorkspace] = None,
     ) -> None:
         if provider.id != model.provider:
             raise ValueError(
@@ -59,12 +67,17 @@ class CodingSession:
                     "the model recorded in the session"
                 )
         self._provider_id = model.provider
+        self._provider = provider
+        self._subagent_slots = asyncio.Semaphore(MAX_SUBAGENTS)
+        self.subagents = SubagentManager(workspace)
         self._model_id = model.id
         self._model = model.model_copy(deep=True)
-        self._tools = list(tools)
+        self._session_tools = [ProgressTool(), ToolResultRecall(session_manager)]
+        self._tools = self._with_session_tools(tools)
         self._options = options
         self._max_turns = max_turns
         self._hooks = hooks
+        self.memory_review = None
         self.compaction = (
             CompactionController(provider, model, session_manager)
             if auto_compact else None
@@ -72,11 +85,12 @@ class CodingSession:
         self.agent = Agent(
             provider=provider,
             model=model,
-            tools=tools,
+            tools=self._tools,
             options=options,
             max_turns=max_turns,
             hooks=hooks,
             prepare_context=self.compaction.prepare if self.compaction is not None else None,
+            background=self.subagents,
         )
 
         self.session_manager = session_manager
@@ -107,11 +121,35 @@ class CodingSession:
     def model(self) -> ModelSpec:
         return self._model.model_copy(deep=True)
 
+    @property
+    def provider(self) -> Provider:
+        return self._provider
+
+    @property
+    def options(self) -> Optional[ModelOptions]:
+        return self._options.model_copy(deep=True) if self._options is not None else None
+
+    @property
+    def subagent_slots(self) -> asyncio.Semaphore:
+        return self._subagent_slots
+
+    def _with_session_tools(self, tools: list[AgentTool]) -> list[AgentTool]:
+        reserved = {tool.name for tool in self._session_tools}
+        for tool in tools:
+            if tool.name in reserved:
+                raise ValueError(f"{tool.name} is reserved for the session")
+        workspace = self.subagents.workspace
+        return [
+            ProtectedTool(tool, workspace) if workspace is not None and tool.name.startswith("mcp_") else tool
+            for tool in tools
+        ] + self._session_tools
+
     def replace_tools(self, tools: list[AgentTool]) -> None:
         if self.is_running or self.has_queued_messages():
             raise ValueError("更新工具需要当前任务结束且没有排队消息。")
-        self.agent.replace_tools(tools)
-        self._tools = list(tools)
+        new_tools = self._with_session_tools(tools)
+        self.agent.replace_tools(new_tools)
+        self._tools = new_tools
 
     def switch_model(
         self, provider: Provider, model: ModelSpec,
@@ -132,11 +170,13 @@ class CodingSession:
             provider=provider, model=model, tools=self._tools,
             options=selected_options, max_turns=self._max_turns, hooks=selected_hooks,
             prepare_context=compaction.prepare if compaction is not None else None,
+            background=self.subagents,
         )
         agent.replace_messages(context.messages)
         # A failed append must leave the running provider and model unchanged.
         self.session_manager.append_model_change(model.provider, model.id)
         self.agent, self.compaction = agent, compaction
+        self._provider = provider
         self._provider_id, self._model_id = model.provider, model.id
         self._model = model.model_copy(deep=True)
         self._options, self._hooks = selected_options, selected_hooks
@@ -145,6 +185,7 @@ class CodingSession:
     async def prompt(
             self,
             text: str,
+            *, continuation: bool = False,
     ) -> AsyncGenerator[AgentEvent, None]:
         if self.agent.state.is_running:
             raise RuntimeError(
@@ -152,6 +193,11 @@ class CodingSession:
             )
 
         context = self.session_manager.build_context()
+
+        if continuation:
+            task = self.session_manager.current_task()
+            if task is None or task[1] != "interrupted":
+                raise ValueError("Only an interrupted task can be continued")
 
         if get_pending_tool_calls(context.messages):
             raise RuntimeError(
@@ -185,7 +231,7 @@ class CodingSession:
 
                 if isinstance(event, AgentStartEvent):
                     message = self.agent.state.messages[-1]
-                    task_start = True
+                    task_start = not continuation
 
                 elif isinstance(
                     event,
@@ -202,6 +248,18 @@ class CodingSession:
                     ToolExecutionEndEvent,
                 ):
                     message = event.result.message
+
+                elif isinstance(event, ToolExecutionStartEvent):
+                    if self.session_manager.header.version >= 2:
+                        expected_leaf_id = self.session_manager.append_runtime(
+                            "tool_intent", call_id=event.call.id,
+                        )
+
+                elif isinstance(event, AgentEndEvent):
+                    if self.session_manager.header.version >= 2:
+                        expected_leaf_id = self.session_manager.append_runtime(
+                            "task_end", reason=event.reason,
+                        )
 
                 elif isinstance(event, ContextCompactedEvent):
                     if self.compaction is None:
@@ -234,6 +292,27 @@ class CodingSession:
 
     def has_queued_messages(self) -> bool:
         return self.agent.has_queued_messages()
+
+    async def apply_agent_patch(self, number: int) -> None:
+        if self.is_running or self.has_queued_messages() or self.subagents.pending():
+            raise ValueError("请等待所有任务结束后再应用补丁。")
+        record = self.subagents.get(number)
+        workspace = self.subagents.workspace
+        tree = record.worktree
+        if tree is None or record.status != "completed" or workspace is None:
+            raise ValueError("只能应用成功完成的隔离任务补丁。")
+        if self.session_manager.build_context().messages != self.agent.state.messages:
+            raise ValueError("会话内容已改变，无法应用补丁。")
+        await tree.run(lambda: tree.apply(workspace))
+        notice = child_notification(
+            record.path.stem, number, "applied",
+            f"用户已将隔离补丁应用到主工作目录，未暂存或提交。请重新读取相关文件：{', '.join(tree.files)}",
+        )
+        try:
+            self.session_manager.append_message(notice)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"补丁已应用，但写入会话记录失败，请检查磁盘：{exc}") from exc
+        self.agent.state.messages.append(notice)
 
     def checkout(self, entry_id: str) -> None:
         if self.is_running:

@@ -59,7 +59,7 @@ class MarkdownPreview:
     def __init__(self, console: Console, prompt: PromptSession[str], output: Optional[TerminalOutput] = None) -> None:
         self.console = console
         self.prompt = prompt
-        self._cache_key: Optional[tuple[str, int, int]] = None
+        self._cache_key: Optional[tuple[str, bool, int, int]] = None
         self._cache = ANSI("")
         self._welcome_key: Optional[tuple[int, bool]] = None
         self._welcome_cache = ANSI("")
@@ -77,7 +77,12 @@ class MarkdownPreview:
                         FormattedTextControl(self._text), dont_extend_height=True,
                         wrap_lines=False, always_hide_cursor=True,
                     ),
-                    filter=Condition(lambda: bool(console.response)),
+                    filter=Condition(lambda: bool(console.response or console.thinking)),
+                ),
+                ConditionalContainer(
+                    Window(FormattedTextControl(console.subagent_fragments),
+                           dont_extend_height=True, always_hide_cursor=True),
+                    filter=Condition(lambda: bool(console.subagent_status)),
                 ),
                 Window(height=1),
             ]),
@@ -155,12 +160,15 @@ class MarkdownPreview:
     def _text(self) -> ANSI:
         size = self.prompt.app.output.get_size()
         width = max(10, size.columns - 2)
-        height = max(2, min(18, size.rows - 11 - self._menu_height()))
-        key = (self.console.response, width, height)
+        height = max(2, min(18, size.rows - 11 - self._menu_height() - len(self.console.subagent_status.splitlines())))
+        key = (self.console.thinking or self.console.response, bool(self.console.thinking), width, height)
         if key != self._cache_key:
             lines = self.console.preview_ansi(width).splitlines()
             if len(lines) > height:
-                lines = ["… 较早内容将在生成完成后显示"] + lines[-(height - 1):]
+                if self.console.thinking:
+                    lines = lines[-height:]
+                else:
+                    lines = ["… 较早内容将在生成完成后显示"] + lines[-(height - 1):]
             self._cache = ANSI("\n".join(" " + line for line in lines))
             self._cache_key = key
         return self._cache

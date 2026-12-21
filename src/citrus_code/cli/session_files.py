@@ -4,10 +4,14 @@ from typing import Optional
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from ..ai.types import TextContent
+from ..coding.session import SessionConflictError, SessionManager
 
 if os.name == "nt":
     import msvcrt
@@ -46,6 +50,49 @@ def session_paths(directory: Path) -> list[Path]:
     if not directory.exists():
         return []
     return sorted(directory.glob("*.jsonl"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+
+
+@dataclass(frozen=True)
+class SessionOverview:
+    path: Path
+    messages: tuple[str, ...]
+    task_status: Optional[str]
+    error: Optional[str] = None
+    title: str = ""
+
+
+def recent_sessions(directory: Path, *, exclude: Optional[Path] = None,
+                    limit: int = 8) -> list[SessionOverview]:
+    """Read recent session summaries without taking ownership or changing them."""
+    result: list[SessionOverview] = []
+    for path in session_paths(directory):
+        if exclude is not None and path.resolve() == exclude.resolve():
+            continue
+        try:
+            manager = SessionManager.load(path)
+            messages = []
+            title = ""
+            for message in manager.build_context().messages:
+                if message.role not in ("user", "assistant"):
+                    continue
+                content = message.content
+                text = content if isinstance(content, str) else " ".join(
+                    part.text for part in content if isinstance(part, TextContent)
+                )
+                text = " ".join(text.split())[:100]
+                if text:
+                    if message.role == "user":
+                        title = text
+                    messages.append(("你：" if message.role == "user" else "Citrus：") + text)
+            task = manager.current_task()
+            if not messages and task is None:
+                continue
+            result.append(SessionOverview(path, tuple(messages[-6:]), task[1] if task else None, title=title))
+        except (OSError, ValueError, SessionConflictError) as exc:
+            result.append(SessionOverview(path, (), None, type(exc).__name__))
+        if len(result) >= limit:
+            break
+    return result
 
 
 @contextmanager

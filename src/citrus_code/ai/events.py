@@ -20,6 +20,11 @@ class TextStartEvent(PartialEvent):
     content_index: int = Field(ge=0)
 
 
+class ReasoningDeltaEvent(PartialEvent):
+    type: Literal["reasoning_delta"] = "reasoning_delta"
+    delta: str
+
+
 class TextDeltaEvent(PartialEvent):
     type: Literal["text_delta"] = "text_delta"
     content_index: int = Field(ge=0)
@@ -80,6 +85,7 @@ class RetryEvent(BaseModel):
 AssistantMessageEvent = Annotated[
     Union[
         StartEvent,
+        ReasoningDeltaEvent,
         TextStartEvent,
         TextDeltaEvent,
         TextEndEvent,

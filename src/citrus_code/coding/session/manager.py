@@ -6,7 +6,8 @@ from pathlib import Path
 from threading import RLock
 from uuid import uuid4
 
-from ...ai.types import Message, UserMessage
+from ...ai.types import AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage
+from ..progress import ProgressUpdate, parse_progress
 from .projection import project_context_entries
 from .storage import JsonlSessionStore, SessionFormatError
 from .types import (
@@ -19,6 +20,7 @@ from .types import (
     SessionHeader,
     SessionLogEntry,
     SessionMessageEntry,
+    RuntimeEntry,
 )
 
 
@@ -51,6 +53,8 @@ class SessionManager:
         # Replay without attaching the store: reading must never append records.
         for line_number, record in records:
             try:
+                if header.version == 1 and isinstance(record, RuntimeEntry):
+                    raise ValueError("Runtime records require session version 2")
                 if isinstance(record, SessionCursorEntry):
                     if record.entry_id is not None and record.entry_id not in session._by_id:
                         raise ValueError(f"Unknown cursor target: {record.entry_id}")
@@ -123,6 +127,58 @@ class SessionManager:
                 raise ValueError("Session changed while preparing compaction")
             return self._append_entry(entry)
 
+    def append_runtime(self, kind: str, *, call_id: Optional[str] = None,
+                       reason: Optional[str] = None) -> str:
+        with self._lock:
+            if self._header.version < 2:
+                raise ValueError("Runtime records require a version 2 session")
+            entry = RuntimeEntry(id=uuid4().hex, parent_id=self._leaf_id,
+                                 timestamp=int(time.time() * 1000),
+                                 kind=kind, call_id=call_id, reason=reason)
+            if (kind == "tool_intent" and (not call_id or reason is not None)) or (
+                kind == "task_end" and (call_id is not None or reason is None)
+            ):
+                raise ValueError("Invalid runtime record")
+            return self._append_entry(entry)
+
+    def current_task(self) -> Optional[tuple[str, str]]:
+        """Return the latest task's user text and durable lifecycle status."""
+        with self._lock:
+            if self._header.version < 2:
+                return None
+            task: Optional[tuple[str, str]] = None
+            for entry in self._get_branch(self._leaf_id):
+                if isinstance(entry, SessionMessageEntry) and entry.task_start:
+                    task = (str(entry.message.content), "running")
+                elif isinstance(entry, RuntimeEntry) and entry.kind == "task_end" and task is not None:
+                    task = (task[0], entry.reason or "error")
+                elif (isinstance(entry, SessionMessageEntry) and isinstance(entry.message, UserMessage)
+                      and not entry.task_start and task is not None and task[1] == "interrupted"):
+                    task = (task[0], "running")
+            return task
+
+    def current_progress(self) -> Optional[ProgressUpdate]:
+        with self._lock:
+            progress: Optional[ProgressUpdate] = None
+            for entry in self._get_branch(self._leaf_id):
+                if isinstance(entry, SessionMessageEntry) and entry.task_start:
+                    progress = None
+                elif isinstance(entry, SessionMessageEntry) and isinstance(entry.message, ToolResultMessage):
+                    update = parse_progress(entry.message)
+                    if update is not None:
+                        progress = update
+            return progress
+
+    def has_tool_intent(self, call_id: str) -> bool:
+        with self._lock:
+            for entry in reversed(self._get_branch(self._leaf_id)):
+                if isinstance(entry, RuntimeEntry) and entry.kind == "tool_intent" and entry.call_id == call_id:
+                    return True
+                if isinstance(entry, SessionMessageEntry) and isinstance(entry.message, AssistantMessage):
+                    if any(isinstance(block, ToolCall) and block.id == call_id for block in entry.message.content):
+                        return False
+            raise ValueError(f"Tool call not found: {call_id}")
+
     def _append_entry(self, entry: SessionEntry) -> str:
         if entry.id in self._by_id:
             raise ValueError(f"Duplicate session entry ID: {entry.id}")
@@ -162,6 +218,16 @@ class SessionManager:
     def get_branch(self) -> list[SessionEntry]:
         with self._lock:
             return self._get_branch(self._leaf_id)
+
+    def has_archived_tool_output(self) -> bool:
+        with self._lock:
+            current = self._leaf_id
+            while current is not None:
+                entry = self._by_id[current]
+                if isinstance(entry, CompactionEntry) and entry.truncated_sources:
+                    return True
+                current = entry.parent_id
+            return False
 
     def _get_branch(self, entry_id: Optional[str]) -> list[SessionEntry]:
         if entry_id is not None and entry_id not in self._by_id:

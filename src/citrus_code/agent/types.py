@@ -10,6 +10,7 @@ class ToolExecutionResult(BaseModel):
 
     content: list[ToolContent]
     details: dict[str, JsonValue] = Field(default_factory=dict)
+    is_error: bool = False
 
 
 class AgentTool(Protocol):

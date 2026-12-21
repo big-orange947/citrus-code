@@ -42,7 +42,7 @@ citrus --config "D:\config\citrus-settings.json" --init-config
       "api_key": "在本机填写你的密钥",
       "extra_body": {"thinking": {"type": "enabled"}, "reasoning_effort": "max"},
       "models": [
-        {"id": "deepseek-flash", "name": "DeepSeek V4.1 Flash", "context_window": 1000000, "max_output_tokens": 32768, "supports_images": true}
+        {"id": "deepseek-flash", "name": "DeepSeek V4.1 Flash", "context_window": 1000000, "max_output_tokens": 131072, "supports_images": true}
       ]
     }
   }
@@ -97,7 +97,7 @@ Anthropic 的 `base_url` 可以填 `https://api.anthropic.com`，程序追加 `/
   不同模型接受的参数不同，示例中的 `reasoning_effort` 不是所有服务都支持。
 
 配置中每个模型可填写显示名称 `name`、`supports_images`、`context_window` 和
-`max_output_tokens`。未声明图片能力时不会发送图片。默认窗口为 1M，默认输出上限为 32768；
+`max_output_tokens`。未声明图片能力时不会发送图片。默认窗口为 1M，未指定模型输出上限时为 32768；
 请按实际模型填写，程序不会把这些声明当作服务端能力验证。
 CLI 输出预算取命令行预算与模型声明上限的较小值。
 状态栏显示模型的 `name`；未填写时显示接口 ID。供应商返回缓存命中数据时，

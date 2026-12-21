@@ -10,12 +10,13 @@ from ...agent.events import ContextCompactedEvent
 from ...ai.provider import Provider
 from ...ai.types import (
     AssistantMessage, ModelContext, ModelSpec, SystemMessage,
-    ToolResultMessage, UserMessage,
+    ToolCall, ToolResultMessage, UserMessage,
 )
 from ..history import get_pending_tool_calls
+from ..progress import parse_progress
 from ..session import CompactionEntry, ContextMessageEntry, SessionManager
 from ..session.projection import project_context_entries
-from .summarize import generate_summary
+from .summarize import generate_summary, truncated_tool_result
 from .tokens import (
     COMPACTION_THRESHOLD, KEEP_RECENT_ROUNDS, KEEP_RECENT_TOKENS,
     estimate_message, estimate_request, replace_system_messages,
@@ -77,6 +78,7 @@ class CompactionController:
         entry = CompactionEntry(
             id=uuid4().hex, parent_id=parent_id, timestamp=int(time.time() * 1000),
             summary=summary, retained_entry_ids=retained_ids,
+            truncated_sources=collect_sources(entries, retained_set),
             tokens_before=tokens_before, tokens_after=0,
         )
         projected = project_context_entries(branch + [entry])
@@ -135,6 +137,24 @@ class CompactionController:
         return estimate_request(context)
 
 
+def collect_sources(entries: list[ContextMessageEntry], retained: set[str]) -> dict[str, str]:
+    paths = {}
+    sources = {}
+    for entry in entries:
+        if entry.id in retained:
+            continue
+        message = entry.message
+        if isinstance(message, AssistantMessage):
+            for block in message.content:
+                if isinstance(block, ToolCall):
+                    paths[block.id] = block.arguments.get("path")
+        elif isinstance(message, ToolResultMessage) and truncated_tool_result(message):
+            path = paths.get(message.tool_call_id)
+            label = f"{message.tool_name} {path}" if isinstance(path, str) else message.tool_name
+            sources[entry.id] = label[:180]
+    return sources
+
+
 def select_retained_entries(entries: list[ContextMessageEntry], *, recent_budget: int = KEEP_RECENT_TOKENS) -> list[str]:
     """Keep a recent suffix of whole model rounds and pin current task users."""
     assistant_indices = [
@@ -162,10 +182,25 @@ def select_retained_entries(entries: list[ContextMessageEntry], *, recent_budget
             index for index in range(len(entries) - 1, -1, -1)
             if isinstance(entries[index].message, UserMessage) and not entries[index].is_summary
         ), len(entries))
+    progress_indices: set[int] = set()
+    for index in range(len(entries) - 1, task_start - 1, -1):
+        message = entries[index].message
+        if not isinstance(message, ToolResultMessage) or parse_progress(message) is None:
+            continue
+        assistant_index = index - 1
+        while assistant_index >= task_start and isinstance(entries[assistant_index].message, ToolResultMessage):
+            assistant_index -= 1
+        if assistant_index >= task_start and isinstance(entries[assistant_index].message, AssistantMessage):
+            end = assistant_index + 1
+            while end < len(entries) and isinstance(entries[end].message, ToolResultMessage):
+                end += 1
+            progress_indices.update(range(assistant_index, end))
+        break
     return [
         item.id for index, item in enumerate(entries)
         if not item.is_summary and (
             isinstance(item.message, SystemMessage) or index >= start
+            or index in progress_indices
             or (index >= task_start and isinstance(item.message, UserMessage))
         )
     ]

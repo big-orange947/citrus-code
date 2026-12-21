@@ -1,12 +1,13 @@
 from typing import Optional, Union
 import time
+import asyncio
 from collections.abc import (
     AsyncGenerator,
     Callable,
     Iterator,
 )
 from ..compat import aclosing
-from typing import Literal
+from typing import Literal, Protocol
 
 from ..ai.events import DoneEvent, ErrorEvent
 from ..ai.provider import Provider
@@ -15,6 +16,8 @@ from ..ai.types import (
     ModelContext,
     ModelOptions,
     ModelSpec,
+    NotificationMessage,
+    UserMessage,
     TextContent,
     ToolCall,
     ToolResultMessage,
@@ -29,6 +32,7 @@ from .events import (
     AgentEvent,
     AgentStartEvent,
     AssistantMessageCommittedEvent,
+    BackgroundWaitEvent,
     ContextCompactedEvent,
     MessageAcceptedEvent,
     ModelEvent,
@@ -43,6 +47,16 @@ from .types import ToolRunResult
 
 
 MessageReader = Callable[[], list[Message]]
+
+
+class BackgroundWork(Protocol):
+    """One run owns its workers. Only the main loop may append their results."""
+
+    def drain(self) -> list[NotificationMessage]: ...
+    def pending(self) -> bool: ...
+    async def wait(self) -> None: ...
+    def wake(self) -> None: ...
+    async def close(self) -> None: ...
 
 
 def _accept_messages(
@@ -63,12 +77,12 @@ def _accept_messages(
 def _finish_pending_tools(
     history: list[Message],
     pending_calls: list[ToolCall],
-    started_call_id: Optional[str],
+    started_call_ids: set[str],
     reason: Literal["aborted", "error"],
 ) -> Iterator[AgentEvent]:
     """Give every unfinished call a corresponding result."""
     for call in pending_calls:
-        started = call.id == started_call_id
+        started = call.id in started_call_ids
 
         if not started:
             yield ToolExecutionStartEvent(call=call)
@@ -128,6 +142,7 @@ async def agent_loop(
     get_steering_messages: Optional[MessageReader] = None,
     get_follow_up_messages: Optional[MessageReader] = None,
     prepare_context: Optional[ContextPreparer] = None,
+    background: Optional[BackgroundWork] = None,
 ) -> AsyncGenerator[AgentEvent, None]:
     if max_turns is not None and max_turns < 1:
         raise ValueError("max_turns must be at least 1")
@@ -147,7 +162,7 @@ async def agent_loop(
     turn = 0
 
     pending_calls: list[ToolCall] = []
-    started_call_id: Optional[str] = None
+    started_call_ids: set[str] = set()
 
     # 上一轮结束时，可能已经为下一轮接纳了队列消息。
     skip_steering_poll = False
@@ -167,6 +182,12 @@ async def agent_loop(
                     messages=history,
                 )
                 return
+
+            # Never interleave notifications with an unfinished tool-call group.
+            if background is not None:
+                for notification in background.drain():
+                    history.append(notification)
+                    yield MessageAcceptedEvent(message=notification, source="background")
 
             if (
                 not skip_steering_poll
@@ -226,7 +247,13 @@ async def agent_loop(
             signal.raise_if_aborted()
 
             terminal: Optional[Union[DoneEvent, ErrorEvent]] = None
-
+            # A just-committed checkpoint may have made a session tool available.
+            context.tools = tool_runner.available_definitions(context.tools)
+            # Providers accept ordinary input text, not our local notification role.
+            context.messages = [
+                UserMessage(content=m.content, timestamp=m.timestamp)
+                if isinstance(m, NotificationMessage) else m for m in context.messages
+            ]
             stream = provider.stream(
                 model=model,
                 context=context,
@@ -261,7 +288,10 @@ async def agent_loop(
                     ):
                         terminal = event
 
-                    yield ModelEvent(event=event)
+                    yield ModelEvent(event=event, provisional=(
+                        isinstance(event, DoneEvent) and event.reason == "stop"
+                        and background is not None and background.pending()
+                    ))
 
             if terminal is None:
                 raise RuntimeError(
@@ -327,31 +357,38 @@ async def agent_loop(
             if reason == "toolUse":
                 while pending_calls:
                     signal.raise_if_aborted()
-
                     call = pending_calls[0]
-                    started_call_id = call.id
+                    # Only tools explicitly marked safe may overlap. A normal tool
+                    # remains a barrier, preserving side-effect ordering.
+                    group = [call]
+                    if tool_runner.can_run_parallel(call):
+                        for candidate in pending_calls[1:]:
+                            if not tool_runner.can_run_parallel(candidate):
+                                break
+                            group.append(candidate)
+                    for item in group:
+                        started_call_ids.add(item.id)
+                        yield ToolExecutionStartEvent(call=item)
 
-                    yield ToolExecutionStartEvent(
-                        call=call,
-                    )
-
-                    result = await wait_with_abort(
-                        operation=tool_runner.execute(
-                            call=call,
-                            hooks=hooks,
-                        ),
-                        signal=signal,
-                    )
-
-                    history.append(result.message)
-
-                    pending_calls.pop(0)
-                    started_call_id = None
-
-                    yield ToolExecutionEndEvent(
-                        call=call,
-                        result=result,
-                    )
+                    tasks = {asyncio.create_task(tool_runner.execute(call=item, hooks=hooks)): item for item in group}
+                    abort_task = asyncio.create_task(signal.wait())
+                    try:
+                        while tasks:
+                            done, _ = await asyncio.wait((*tasks, abort_task), return_when=asyncio.FIRST_COMPLETED)
+                            if abort_task in done:
+                                raise AgentAbortedError("The Agent run was aborted")
+                            for task in done:
+                                item = tasks.pop(task)
+                                result = task.result()
+                                history.append(result.message)
+                                pending_calls.remove(item)
+                                started_call_ids.discard(item.id)
+                                yield ToolExecutionEndEvent(call=item, result=result)
+                    finally:
+                        abort_task.cancel()
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(abort_task, *tasks, return_exceptions=True)
 
                 continue
 
@@ -361,6 +398,10 @@ async def agent_loop(
                 max_turns is None
                 or turn < max_turns
             )
+
+            if reason == "stop" and not can_continue and background is not None and background.pending():
+                yield AgentEndEvent(reason="max_turns", messages=history)
+                return
 
             if reason == "stop" and can_continue:
                 signal.raise_if_aborted()
@@ -372,6 +413,13 @@ async def agent_loop(
 
                 if get_steering_messages is not None:
                     queued = get_steering_messages()
+
+                # A model stop is provisional until workers have reported. Do not
+                # start a queued follow-up before the current task is complete.
+                if not queued and background is not None and background.pending():
+                    yield BackgroundWaitEvent()
+                    await wait_with_abort(background.wait(), signal)
+                    continue
 
                 if (
                     not queued
@@ -402,7 +450,7 @@ async def agent_loop(
         for event in _finish_pending_tools(
             history=history,
             pending_calls=pending_calls,
-            started_call_id=started_call_id,
+            started_call_ids=started_call_ids,
             reason="aborted",
         ):
             yield event
@@ -416,7 +464,7 @@ async def agent_loop(
         for event in _finish_pending_tools(
             history=history,
             pending_calls=pending_calls,
-            started_call_id=started_call_id,
+            started_call_ids=started_call_ids,
             reason="error",
         ):
             yield event

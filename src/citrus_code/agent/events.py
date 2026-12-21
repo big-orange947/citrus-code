@@ -29,12 +29,17 @@ class MessageAcceptedEvent(AgentEventBase):
     type: Literal["message_accepted"] = "message_accepted"
 
     message: Message
-    source: Literal["steering", "follow_up"]
+    source: Literal["steering", "follow_up", "background"]
+
+
+class BackgroundWaitEvent(AgentEventBase):
+    type: Literal["background_wait"] = "background_wait"
 
 
 class ModelEvent(AgentEventBase):
     type: Literal["model_event"] = "model_event"
     event: AssistantMessageEvent
+    provisional: bool = False
 
 
 class AssistantMessageCommittedEvent(AgentEventBase):
@@ -89,6 +94,7 @@ AgentEvent = Annotated[
         AgentStartEvent,
         TurnStartEvent,
         MessageAcceptedEvent,
+        BackgroundWaitEvent,
         ModelEvent,
         AssistantMessageCommittedEvent,
         ToolExecutionStartEvent,

@@ -32,6 +32,7 @@ from ..events import (
     DoneEvent,
     ErrorEvent,
     StartEvent,
+    ReasoningDeltaEvent,
     TextDeltaEvent,
     TextEndEvent,
     TextStartEvent,
@@ -302,6 +303,7 @@ async def stream_assistant_events(
 
                 if delta.reasoning_content:
                     message.reasoning_content = (message.reasoning_content or "") + delta.reasoning_content
+                    yield ReasoningDeltaEvent(delta=delta.reasoning_content, partial=message)
 
                 if finish_reason is not None:
                     if delta.content or delta.tool_calls:

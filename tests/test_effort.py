@@ -8,7 +8,8 @@ import httpx
 from prompt_toolkit.completion import CompleteEvent
 from prompt_toolkit.document import Document
 
-from citrus_code.ai.events import DoneEvent
+from citrus_code.ai.events import DoneEvent, ReasoningDeltaEvent, TextStartEvent, RetryEvent
+from citrus_code.agent.events import ModelEvent
 from citrus_code.ai.types import AssistantMessage, ModelContext, ToolDefinition, UserMessage
 from citrus_code.cli.commands import SlashCommandCompleter
 from citrus_code.cli.models import ModelController
@@ -50,6 +51,7 @@ class EffortTest(unittest.IsolatedAsyncioTestCase):
                     controller.set_effort(model, level)
                     events = [event async for event in provider.stream(model, context)]
                     done = next(event for event in events if isinstance(event, DoneEvent))
+                    self.assertTrue(any(isinstance(event, ReasoningDeltaEvent) and event.delta == "reason" for event in events))
                     self.assertEqual(done.message.reasoning_content, "reason")
                     self.assertEqual(requests[-1]["thinking"], {"type": "enabled"})
                     self.assertEqual(requests[-1]["reasoning_effort"], level)
@@ -59,6 +61,18 @@ class EffortTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(any(isinstance(event, DoneEvent) for event in events))
                 self.assertEqual(requests[-1]["messages"][-1]["reasoning_content"], "previous reason")
                 self.assertEqual(controller.effort_for(model.model_copy(update={"base_url": "https://relay.example"})), None)
+
+    async def test_thinking_preview_is_transient_and_cleared_on_retry(self):
+        console = Console()
+        message = AssistantMessage(content=[], api="chat-completions", provider="deepseek", model="deepseek-flash",
+                                   usage=None, stop_reason="pending", timestamp=0)
+        console.event(ModelEvent(event=ReasoningDeltaEvent(delta="checking", partial=message)))
+        self.assertEqual(console.thinking, "checking")
+        console.event(ModelEvent(event=TextStartEvent(content_index=0, partial=message)))
+        self.assertEqual(console.thinking, "")
+        console.event(ModelEvent(event=ReasoningDeltaEvent(delta="retry me", partial=message)))
+        console.event(ModelEvent(event=RetryEvent(attempt=1, max_retries=3, delay_seconds=2, error_message="temporary")))
+        self.assertEqual(console.thinking, "")
 
     async def test_command_menu_and_colored_status(self):
         with tempfile.TemporaryDirectory() as folder:
