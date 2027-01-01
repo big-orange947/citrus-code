@@ -1,10 +1,12 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/big-orange947/citrus-code/main/assets/citrus-banner.svg" width="960" alt="Citrus Code · 支持并行任务和会话恢复的终端编程助手">
+  <img src="https://raw.githubusercontent.com/big-orange947/citrus-code/main/assets/citrus-logo.png" width="124" height="124" alt="Citrus Code 像素柑橘">
 </p>
 
+<h1 align="center">Citrus Code</h1>
+
 <p align="center">
-  <a href="https://pypi.org/project/citrus-code/"><img alt="PyPI 版本" src="https://img.shields.io/pypi/v/citrus-code?label=PyPI&amp;color=d79570"></a>
-  <img alt="Python 3.9+" src="https://img.shields.io/badge/Python-3.9%2B-8ea76c">
+  <a href="https://pypi.org/project/citrus-code/"><img alt="PyPI 版本" src="https://img.shields.io/pypi/v/citrus-code?label=PyPI&amp;color=e87917"></a>
+  <img alt="Python 3.9+" src="https://img.shields.io/badge/Python-3.9%2B-659535">
   <a href="https://github.com/big-orange947/citrus-code/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-8caac0"></a>
 </p>
 
