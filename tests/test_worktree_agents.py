@@ -144,6 +144,10 @@ class WorktreeTests(unittest.IsolatedAsyncioTestCase):
             await self.ui._command("/agents apply 2")
         b.worktree.patch.unlink()
         self.assertIsNone(completed_child_result(self.manager, b.description))
+        await self.ui._command("/rewind files")
+        self.assertEqual(self.target.read_bytes(), b"value = 'original'\n")
+        self.assertFalse((self.root / "new file.py").exists())
+        self.assertEqual(self.git("diff", "--cached"), b"")
 
     async def test_cancel_keeps_patch_without_applying(self):
         task = asyncio.create_task(self.run_parent())

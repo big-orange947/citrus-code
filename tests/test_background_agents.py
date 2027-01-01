@@ -1,17 +1,13 @@
 import asyncio
 import json
-import sys
 import tempfile
 import unittest
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from prompt_toolkit.application import create_app_session
 from prompt_toolkit.completion import CompleteEvent
 from prompt_toolkit.document import Document
-from prompt_toolkit.input import create_pipe_input
-from prompt_toolkit.output import DummyOutput
 
 from citrus_code.agent.events import BackgroundWaitEvent, MessageAcceptedEvent
 from citrus_code.ai.events import DoneEvent
@@ -21,7 +17,7 @@ from citrus_code.ai.types import (
 )
 from citrus_code.cli.commands import SlashCommandCompleter
 from citrus_code.cli.render import Console
-from citrus_code.cli.terminal import InteractiveTerminal
+from citrus_code.cli.terminal import HELP, InteractiveTerminal
 from citrus_code.coding.coding_session import CodingSession
 from citrus_code.coding.history import get_pending_tool_calls
 from citrus_code.coding.session import SessionManager
@@ -141,9 +137,6 @@ class BackgroundTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.current_task(), ("主任务", "stop"))
         self.assertEqual(self.console.subagent_status, "")
         self.assertNotIn("子任务证据", self.output.getvalue())
-        await self.ui._command("/agents 1")
-        self.assertIn("子任务证据", self.output.getvalue())
-        self.assertIn("8 tokens", self.output.getvalue())
 
     async def test_parent_reads_while_child_waits_and_follow_up_runs_last(self):
         self.setup_session()
@@ -161,39 +154,20 @@ class BackgroundTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.script.parents[-1].messages[-1].content, "下个任务")
         self.assertEqual(len(self.check_history()), 1)
 
-    async def test_interactive_agent_menu_opens_selected_details(self):
+    async def test_agent_views_are_absent_from_help_completion_and_dispatch(self):
         self.setup_session()
         self.script.release.set()
         await self.run_parent()
-        opened = asyncio.Event()
-        display = self.console.child_details
-
-        def show(record):
-            display(record)
-            opened.set()
-
-        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()), \
-                patch.object(self.console, "child_details", side_effect=show), \
-                patch("citrus_code.cli.terminal.is_dumb_terminal", return_value=False), \
-                patch.object(sys.modules["prompt_toolkit.shortcuts.prompt"], "is_dumb_terminal", return_value=False):
-            terminal = asyncio.create_task(self.ui.run())
-            try:
-                pipe.send_text("/agents\r")
-                for _ in range(100):
-                    await asyncio.sleep(0.02)
-                    if terminal.done():
-                        await terminal
-                    if self.console.rich.file is not self.output:
-                        state = self.console.rich.file.prompt.default_buffer.complete_state
-                        if state and state.current_completion and state.current_completion.text == "1":
-                            break
-                else:
-                    self.fail("No agent selected in the menu")
-                pipe.send_text("\r")
-                await asyncio.wait_for(opened.wait(), 5)
-            finally:
-                pipe.send_text("/quit\r")
-                await asyncio.wait_for(terminal, 5)
+        self.assertNotIn("/agents", HELP)
+        completer = SlashCommandCompleter(agents=self.ui._agent_choices)
+        for prefix in ("/", "/ag", "/agents", "/agents ", "/agents 1"):
+            options = [c.text for c in completer.get_completions(Document(prefix), CompleteEvent())]
+            self.assertNotIn("/agents", options)
+            self.assertNotIn("1", options)
+        for command in ("/agents", "/agents 1"):
+            with self.assertRaises(ValueError):
+                await self.ui._command(command)
+        self.assertNotIn("子任务证据", self.output.getvalue())
 
     async def test_cancel_one_preserves_sibling_and_cap(self):
         self.setup_session(6)
@@ -203,9 +177,7 @@ class BackgroundTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(receipts), 6)
         self.assertEqual(sum(m.is_error for m in receipts), 1)
         self.assertEqual(len(self.session.subagents.list()), 5)
-        with patch("citrus_code.cli.terminal.is_dumb_terminal", return_value=True):
-            await self.ui._command("/agents")
-            self.assertIn("○  #02   运行中", self.output.getvalue())
+        self.assertIn("#02", self.console.subagent_status)
         await self.ui._command("/agents cancel 2")
         self.assertEqual(self.script.active, 4)
         self.assertFalse(task.done())
@@ -307,6 +279,6 @@ class BackgroundTest(unittest.IsolatedAsyncioTestCase):
 
     def test_completion(self):
         completer = SlashCommandCompleter(agents=lambda action: [("1", "进行中")] if action == "cancel" else [("2", "完成")])
-        for prefix, expected in (("/agents ", "2"), ("/agents cancel ", "1"), ("/agents diff ", "2"), ("/agents apply ", "2")):
+        for prefix, expected in (("/agents cancel ", "1"), ("/agents diff ", "2"), ("/agents apply ", "2")):
             items = list(completer.get_completions(Document(prefix), CompleteEvent()))
             self.assertEqual([item.text for item in items], [expected])

@@ -81,6 +81,7 @@ class EditTool:
 
             first_changed_line = 1
             matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
+            unchanged = sum(block.size for block in matcher.get_matching_blocks())
             for tag, _, _, new_start, _ in matcher.get_opcodes():
                 if tag != "equal":
                     first_changed_line = new_start + 1
@@ -99,5 +100,7 @@ class EditTool:
                 "diff": patch,
                 "patch": patch,
                 "firstChangedLine": first_changed_line,
+                "line_changes": {args.path: {"added": len(new_lines) - unchanged,
+                                              "removed": len(old_lines) - unchanged}},
             },
         )

@@ -90,13 +90,23 @@ class LocalSearchOperations:
         if not search_root.exists():
             raise FileNotFoundError(f"Path not found: {root}")
         root_is_directory = search_root.is_dir()
-        command = [find_executable("rg"), "--json", "--line-number", "--color=never", "--hidden", "--sort=path"]
+        # A workspace may contain several repositories and have its own .gitignore.
+        # Let rg search in parallel instead of forcing a serial path sort.
+        command = [find_executable("rg"), "--json", "--line-number", "--color=never", "--hidden", "--no-require-git"]
         if ignore_case:
             command.append("--ignore-case")
         if literal:
             command.append("--fixed-strings")
         if glob is not None:
             command.extend(["--glob", glob])
+        if root_is_directory:
+            # Apply exclusions after the caller's glob. Session locks are held
+            # open on Windows, and session transcripts can match the query itself.
+            command.extend(["--glob", "!.git", "--glob", "!**/.citrus-code/sessions"])
+            if search_root.name == ".citrus-code":
+                command.extend(["--glob", "!sessions"])
+            if search_root.name == "sessions" and search_root.parent.name == ".citrus-code":
+                command.extend(["--glob", "!*.jsonl.lock"])
         command.extend(["--", pattern, root])
         async with aclosing(command_lines(command, cwd, success_codes=(0, 1))) as stream:
             async for raw in stream:

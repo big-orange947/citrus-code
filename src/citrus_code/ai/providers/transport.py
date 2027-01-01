@@ -1,5 +1,7 @@
 """Shared HTTP/SSE transport and retry classification for model protocols."""
 
+import socket
+import ssl
 from collections.abc import AsyncGenerator
 from typing import Optional
 
@@ -70,6 +72,27 @@ async def stream_sse(
             yield "\n".join(data)
 
 
+def connection_detail(url: str, error: httpx.HTTPError) -> str:
+    """Keep headers, response bodies and credentials out of connection diagnostics."""
+    host = httpx.URL(url).host or "模型服务"
+    if isinstance(error, httpx.ProxyError):
+        return f"代理无法连接 {host}，请检查代理端口和分流规则。"
+    if isinstance(error, httpx.TimeoutException):
+        return f"请求 {host} 超时，请检查网络或稍后重试。"
+    cause: Optional[BaseException] = error
+    while cause is not None:
+        if isinstance(cause, socket.gaierror):
+            return f"连接 {host} 时 DNS 解析失败，请核对接口域名和代理地址。"
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            return f"{host} 的 TLS 证书校验失败，请检查域名、系统时间和证书。"
+        if isinstance(cause, ssl.SSLError):
+            return f"与 {host} 的 TLS 握手失败，请检查 HTTPS 地址和代理设置。"
+        if isinstance(cause, ConnectionRefusedError):
+            return f"连接 {host} 被拒绝，请检查服务和代理端口。"
+        cause = cause.__cause__ or cause.__context__
+    return f"与 {host} 通信失败（{type(error).__name__}），请核对 API 域名、DNS 和系统代理。"
+
+
 def error_event(message: AssistantMessage, exc: Exception) -> ErrorEvent:
     message.stop_reason = "error"
     retryable = isinstance(exc, (
@@ -86,5 +109,11 @@ def error_event(message: AssistantMessage, exc: Exception) -> ErrorEvent:
         detail = "模型响应未完整接收，连接已中断。本条回复中的工具调用未执行。原始错误：" + detail
     elif isinstance(exc, httpx.ReadTimeout):
         detail = "等待模型响应数据超时；此前已完成的工具操作保留，可用 --model-timeout 调整空闲超时。"
+    elif isinstance(exc, (httpx.ConnectError, httpx.ProxyError, httpx.ConnectTimeout)):
+        try:
+            endpoint = str(exc.request.url)
+        except RuntimeError:  # A custom transport may omit the request.
+            endpoint = ""
+        detail = connection_detail(endpoint, exc)
     message.error_message = f"{type(exc).__name__}: {detail}"
     return ErrorEvent(reason="error", error=message, retryable=retryable, retry_after_seconds=retry_after)

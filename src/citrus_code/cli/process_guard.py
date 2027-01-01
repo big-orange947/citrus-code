@@ -31,11 +31,12 @@ class _ExtendedLimits(ctypes.Structure):
 
 
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x800
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _job: Optional[int] = None
 
 
-def supervise_cli_processes() -> None:
+def supervise_cli_processes(*, allow_workers: bool = True) -> None:
     """Call once, only in the CLI entry point, before starting tools or MCP."""
     global _job
     if os.name != "nt" or _job is not None:
@@ -59,6 +60,10 @@ def supervise_cli_processes() -> None:
     try:
         limits = _ExtendedLimits()
         limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if allow_workers:
+            # Only processes explicitly launched with CREATE_BREAKAWAY_FROM_JOB
+            # can leave. A worker creates its own non-breakaway kill-on-close job.
+            limits.BasicLimitInformation.LimitFlags |= _JOB_OBJECT_LIMIT_BREAKAWAY_OK
         if not kernel.SetInformationJobObject(handle, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                                                ctypes.byref(limits), ctypes.sizeof(limits)):
             raise ctypes.WinError(ctypes.get_last_error())

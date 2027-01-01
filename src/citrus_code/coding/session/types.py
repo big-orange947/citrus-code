@@ -75,7 +75,7 @@ class RuntimeEntry(SessionEntryBase):
     """Durable task or tool execution boundary, excluded from model messages."""
 
     type: Literal["runtime"] = "runtime"
-    kind: Literal["tool_intent", "task_end"]
+    kind: Literal["tool_intent", "task_end", "task_resume"]
     call_id: Optional[str] = Field(default=None, alias="callId")
     reason: Optional[Literal["stop", "length", "error", "aborted", "max_turns", "interrupted"]] = None
 
@@ -85,6 +85,8 @@ class RuntimeEntry(SessionEntryBase):
             raise ValueError("Invalid tool intent")
         if self.kind == "task_end" and (self.call_id is not None or self.reason is None):
             raise ValueError("Invalid task end")
+        if self.kind == "task_resume" and (self.call_id is not None or self.reason is not None):
+            raise ValueError("Invalid task resume")
         return self
 
 

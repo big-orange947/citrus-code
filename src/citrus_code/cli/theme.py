@@ -6,12 +6,12 @@ from prompt_toolkit.styles import Style
 from rich.theme import Theme
 
 
-ACCENT = "#d79570"
-MUTED = "#8b929c"
-BORDER = "#50555e"
-SUCCESS = "#98c379"
-ERROR = "#e06c75"
-INFO = "#82b9d6"
+ACCENT = "#f1a574"
+MUTED = "#9299a6"
+BORDER = "#464b55"
+SUCCESS = "#99bd91"
+ERROR = "#f08080"
+INFO = "#99bace"
 
 LOGO = "\n".join((
     "      ▄█▀▀",
@@ -22,10 +22,13 @@ LOGO = "\n".join((
 
 RICH_THEME = Theme({
     "accent": f"bold {ACCENT}", "muted": MUTED, "border": BORDER,
-    "welcome.divider": "#754b38", "welcome.leaf": "#8ea76c",
+    "welcome.leaf": "#a8bf83", "request": "bold #f0f1f5 on #282b31",
+    "request.label": "bold #a6d5ee on #282b31", "work": "#d0d4df",
+    "work.title": "bold #c8b3fa", "work.time": "#bca6ee",
+    "tool.detail": "#c9cbd1 on #333436",
     "success": SUCCESS, "error": ERROR, "info": INFO,
     "markdown.h1": f"bold {ACCENT}", "markdown.h2": f"bold {ACCENT}",
-    "markdown.h3": f"bold {INFO}", "markdown.code": f"{ACCENT} on #25272c",
+    "markdown.h3": f"bold {INFO}", "markdown.code": "#b1bced",
     "markdown.link": f"underline {INFO}", "markdown.link_url": MUTED,
     "markdown.block_quote": MUTED,
 })
@@ -34,7 +37,8 @@ PROMPT_STYLE = Style.from_dict({
     "prompt": f"bold {ACCENT}", "placeholder": MUTED,
     "input.separator": BORDER, "bottom-toolbar": "noreverse",
     "bottom-toolbar.text": MUTED, "status": SUCCESS,
-    "status.busy": ACCENT, "status.dim": MUTED,
+    "status.busy": ACCENT, "status.dim": MUTED, "status.model": "#c2c8d2",
+    "status.error": ERROR, "status.work": "#c8b3fa",
     "effort.low": "#98c379", "effort.high": "#e5c07b", "effort.max": "#c6a0f6",
     "completion-menu.completion": "bg:#25272c #c9cdd3",
     "completion-menu.completion.current": f"bg:#45404a {ACCENT}",
@@ -58,7 +62,5 @@ def clean_text(text: str) -> str:
 
 def format_context_window(tokens: int) -> str:
     if tokens >= 1_000_000:
-        return f"{tokens / 1_000_000:g}M"
-    if tokens >= 1000:
-        return f"{tokens / 1000:g}k"
-    return str(tokens)
+        return f"{tokens / 1_000_000:.0f}M"
+    return f"{tokens / 1000:g}k"

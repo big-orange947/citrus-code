@@ -7,6 +7,7 @@ import httpx
 from pydantic import JsonValue, SecretStr
 
 from ..events import AssistantMessageEvent
+from ..model_limits import is_deepseek_v4
 from ..retry import stream_with_retries
 from ..types import ModelContext, ModelOptions, ModelSpec
 from .chat_completions import build_chat_request, stream_assistant_events, stream_chat_data
@@ -19,7 +20,7 @@ class OpenAICompatibleProvider:
         *, provider_id: str, name: Optional[str] = None, auth_type: str = "bearer",
         headers: Optional[dict[str, str]] = None, extra_body: Optional[dict[str, JsonValue]] = None,
         include_usage: bool = True, max_tokens_field: str = "max_tokens",
-        reasoning_effort: Optional[Callable[[], str]] = None,
+        reasoning_effort: Optional[Callable[[ModelSpec], Optional[str]]] = None,
     ) -> None:
         if not models or any(model.provider != provider_id or model.api != "chat-completions" for model in models):
             raise ValueError("Models must belong to this Chat Completions provider")
@@ -51,9 +52,13 @@ class OpenAICompatibleProvider:
         if self._max_tokens_field != "max_tokens" and "max_tokens" in body:
             body[self._max_tokens_field] = body.pop("max_tokens")
         apply_extra_body(body, self._extra_body)
-        if self._reasoning_effort is not None:
+        effort = self._reasoning_effort(model) if self._reasoning_effort is not None else None
+        if options and options.disable_thinking and is_deepseek_v4(model.id):
+            body["thinking"] = {"type": "disabled"}
+            body.pop("reasoning_effort", None)
+        elif effort is not None:
             body["thinking"] = {"type": "enabled"}
-            body["reasoning_effort"] = self._reasoning_effort()
+            body["reasoning_effort"] = effort
             if context.tools:
                 for message in body["messages"]:
                     if isinstance(message, dict) and message.get("role") == "assistant":

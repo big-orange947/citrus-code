@@ -6,6 +6,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from citrus_code.agent.events import AgentStartEvent
 from citrus_code.ai.providers.fake import FakeProvider
 from citrus_code.ai.types import AssistantMessage, TextContent, ToolCall, ToolResultMessage, UserMessage
 from citrus_code.cli.render import Console
@@ -18,6 +19,126 @@ from citrus_code.coding.session.recovery import recover_interrupted_task
 
 
 class SessionPickerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_old_resume_prompt_is_hidden_only_at_resume_boundary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "old.jsonl"
+            old = SessionManager.create(root, path)
+            text = ("请继续上次中断的任务。先检查当前工作区和已有工具结果；"
+                    "对于执行状态未知的工具调用，先核实实际状态，再决定如何继续。")
+            old.append_message(UserMessage(content="原始问题", timestamp=1), task_start=True)
+            old.append_runtime("task_end", reason="interrupted")
+            old.append_message(UserMessage(content=text, timestamp=2))
+            old.append_message(UserMessage(content="用户补充", timestamp=3))
+            old.append_runtime("task_end", reason="aborted")
+            provider = FakeProvider(["完成"], delay_seconds=0)
+            old.append_model_change(provider.id, provider.get_models()[0].id)
+            original = path.read_bytes()
+            restored = SessionManager.load(path)
+            session = CodingSession(provider, provider.get_models()[0], [], restored, auto_compact=False)
+            self.assertEqual([m.content for m in session.agent.state.messages], ["原始问题", "用户补充"])
+            console = Console()
+            console.rich.file = StringIO()
+            console.restore_last_turn(session)
+            self.assertNotIn("请继续上次", console.rich.file.getvalue())
+            self.assertIn("用户补充", console.rich.file.getvalue())
+            self.assertEqual(path.read_bytes(), original)
+            restored.append_message(UserMessage(content=text, timestamp=4), task_start=True)
+            self.assertEqual(restored.build_context().messages[-1].content, text)
+
+    async def test_sessions_then_continue_after_manual_stop_keeps_tool_results(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old = SessionManager.create(root, root / "old.jsonl")
+            old.append_message(UserMessage(content="检查 issue", timestamp=1), task_start=True)
+            for call_id, output, failed in [("a", "gh unavailable", True), ("b", "22 issues", False)]:
+                call = ToolCall(id=call_id, name="powershell", arguments={"command": "query"})
+                old.append_message(AssistantMessage(
+                    content=[call], api="fake", provider="fake", model="fake-text",
+                    usage=None, stop_reason="toolUse", timestamp=2,
+                ))
+                old.append_runtime("tool_intent", call_id=call_id)
+                old.append_message(ToolResultMessage(tool_call_id=call_id, tool_name=call.name,
+                                   content=[TextContent(text=output)], is_error=failed, timestamp=3))
+            old.append_runtime("task_end", reason="aborted")
+            current = SessionManager.create(root, root / "current.jsonl")
+            provider = FakeProvider(["检查完成"], delay_seconds=0)
+            model = provider.get_models()[0]
+            console = Console()
+            console.rich.file = StringIO()
+            picker = InteractiveTerminal(CodingSession(provider, model, [], current, auto_compact=False), console)
+            self.assertTrue(await picker._command("/sessions"))
+            self.assertEqual(picker._resume_request, ResumeRequest(old.file_path))
+            restored = SessionManager.load(old.file_path)
+            self.assertFalse(recover_interrupted_task(restored))
+            session = CodingSession(provider, model, [], restored, auto_compact=False)
+            console.restore_last_turn(session)
+            self.assertIn("gh unavailable", console.rich.file.getvalue())
+            self.assertIn("22 issues", console.rich.file.getvalue())
+            self.assertEqual(restored.current_task(), ("检查 issue", "aborted"))
+            terminal = InteractiveTerminal(session, console)
+            before = restored.build_context().messages
+            console.rich.file = StringIO()
+            with patch.object(provider, "stream", wraps=provider.stream) as stream:
+                await terminal._command("/continue")
+                self.assertEqual((await terminal._active).exit_code, 0)
+                self.assertEqual(stream.call_args.kwargs["context"].messages, before)
+            self.assertNotIn("请继续上次", console.rich.file.getvalue())
+            self.assertNotIn("你 ", console.rich.file.getvalue())
+            self.assertEqual(restored.build_context().messages[:-1], before)
+            self.assertEqual(sum(getattr(e, "kind", None) == "task_resume" for e in restored.get_branch()), 1)
+            self.assertEqual(restored.current_task(), ("检查 issue", "stop"))
+            results = [m for m in restored.build_context().messages if isinstance(m, ToolResultMessage)]
+            self.assertEqual([(m.tool_call_id, m.is_error) for m in results], [("a", True), ("b", False)])
+
+    async def test_abort_then_direct_continue_and_second_interruption(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old = SessionManager.create(root, root / "old.jsonl")
+            provider = FakeProvider(["完成"], delay_seconds=0)
+            model = provider.get_models()[0]
+            session = CodingSession(provider, model, [], old, auto_compact=False)
+            async for event in session.prompt("原任务"):
+                if isinstance(event, AgentStartEvent):
+                    session.abort()
+            self.assertEqual(old.current_task(), ("原任务", "aborted"))
+            current = SessionManager.create(root, root / "current.jsonl")
+            console = Console()
+            console.rich.file = StringIO()
+            picker = InteractiveTerminal(CodingSession(provider, model, [], current, auto_compact=False), console)
+            self.assertTrue(await picker._command("/continue"))
+            self.assertEqual(picker._resume_request, ResumeRequest(old.file_path, continue_task=True))
+            restored = SessionManager.load(old.file_path)
+            resumed = CodingSession(provider, model, [], restored, auto_compact=False)
+            stream = resumed.prompt(continuation=True)
+            self.assertIsInstance(await stream.__anext__(), AgentStartEvent)
+            await stream.aclose()
+            again = SessionManager.load(old.file_path)
+            self.assertEqual(again.current_task(), ("原任务", "running"))
+            self.assertEqual(again.build_context().messages, old.build_context().messages)
+            self.assertTrue(recover_interrupted_task(again))
+            terminal = InteractiveTerminal(CodingSession(provider, model, [], again, auto_compact=False), console)
+            await terminal._continue_restored_task()
+            self.assertEqual((await terminal._active).exit_code, 0)
+            self.assertEqual(again.current_task(), ("原任务", "stop"))
+            self.assertEqual([m.content for m in again.build_context().messages if isinstance(m, UserMessage)], ["原任务"])
+
+    async def test_completed_turn_does_not_switch_to_an_older_aborted_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old = SessionManager.create(root, root / "old.jsonl")
+            old.append_message(UserMessage(content="旧任务", timestamp=1), task_start=True)
+            old.append_runtime("task_end", reason="aborted")
+            current = SessionManager.create(root, root / "current.jsonl")
+            current.append_message(UserMessage(content="已完成", timestamp=2), task_start=True)
+            current.append_runtime("task_end", reason="stop")
+            provider = FakeProvider([], delay_seconds=0)
+            terminal = InteractiveTerminal(CodingSession(provider, provider.get_models()[0], [], current,
+                                                          auto_compact=False), Console())
+            self.assertFalse(await terminal._command("/continue"))
+            self.assertIsNone(terminal._resume_request)
+            self.assertIsNone(terminal._active)
+
     async def test_picker_and_continue_use_selected_session_history(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

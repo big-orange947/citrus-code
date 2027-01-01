@@ -1,6 +1,7 @@
 import unicodedata
 from bisect import bisect_right
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -36,6 +37,18 @@ class MatchedEdit:
 
 def normalize_to_lf(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def line_changes(before: bytes, after: bytes) -> dict[str, int]:
+    """Count changed text lines, ignoring BOM and platform newline differences."""
+    old = normalize_to_lf(before.decode("utf-8-sig")).splitlines(keepends=True)
+    new = normalize_to_lf(after.decode("utf-8-sig")).splitlines(keepends=True)
+    # Exclude a common tail before difflib's repeated-line heuristic runs.
+    while old and new and old[-1] == new[-1]:
+        old.pop()
+        new.pop()
+    same = sum(block.size for block in SequenceMatcher(None, old, new).get_matching_blocks())
+    return {"added": len(new) - same, "removed": len(old) - same}
 
 
 def normalize_for_match(text: str) -> str:

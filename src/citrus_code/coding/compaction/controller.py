@@ -1,7 +1,8 @@
 """Coding policy for automatic compaction and its pending durable checkpoint."""
-from typing import Optional
-
 import time
+from collections.abc import Callable
+from contextlib import suppress
+from typing import Optional
 from uuid import uuid4
 
 from ...agent.cancellation import AbortSignal
@@ -9,14 +10,15 @@ from ...agent.context import PreparedContext
 from ...agent.events import ContextCompactedEvent
 from ...ai.provider import Provider
 from ...ai.types import (
-    AssistantMessage, ModelContext, ModelSpec, SystemMessage,
+    AssistantMessage, ModelContext, ModelOptions, ModelSpec, SystemMessage,
     ToolCall, ToolResultMessage, UserMessage,
 )
+from ..ask_user import AskUserTool
 from ..history import get_pending_tool_calls
 from ..progress import parse_progress
 from ..session import CompactionEntry, ContextMessageEntry, SessionManager
 from ..session.projection import project_context_entries
-from .summarize import generate_summary, truncated_tool_result
+from .summarize import RecoverableSummaryError, SummaryProgress, generate_summary, truncated_tool_result
 from .tokens import (
     COMPACTION_THRESHOLD, KEEP_RECENT_ROUNDS, KEEP_RECENT_TOKENS,
     estimate_message, estimate_request, replace_system_messages,
@@ -24,7 +26,8 @@ from .tokens import (
 
 
 class CompactionController:
-    def __init__(self, provider: Provider, model: ModelSpec, manager: SessionManager) -> None:
+    def __init__(self, provider: Provider, model: ModelSpec, manager: SessionManager,
+                 options: Optional[ModelOptions] = None) -> None:
         self._provider = provider
         self._model = model
         self._manager = manager
@@ -32,6 +35,14 @@ class CompactionController:
         self._recent_budget = min(KEEP_RECENT_TOKENS, max(1, self._threshold // 6))
         self._pending: Optional[CompactionEntry] = None
         self.last_estimate: Optional[int] = None
+        self.on_progress: Optional[Callable[[SummaryProgress], None]] = None
+        self._checkpoint = manager.file_path.with_suffix(".compaction.json") if manager.file_path else None
+        window = model.context_window or 1_000_000
+        output = (options.max_output_tokens if options else None) or model.max_output_tokens
+        # Keep the full requested output allowance and a margin for estimation error.
+        self._safe_limit = int(window * 0.95) - (output or int(window * 0.4))
+        self._retry_at = 0
+        self._skip_remaining = 0
 
     async def prepare(self, context: ModelContext, signal: AbortSignal) -> Optional[PreparedContext]:
         self._pending = None
@@ -49,9 +60,14 @@ class CompactionController:
         tokens_before = self._estimate(context, entries, latest)
         self.last_estimate = tokens_before
         if tokens_before < self._threshold:
+            self._skip_remaining = 0
             return None
         if get_pending_tool_calls(ordinary):
             raise ValueError("Compaction requires all tool results to be present")
+        if self._skip_remaining and tokens_before < min(self._retry_at, self._safe_limit):
+            self._skip_remaining -= 1
+            return None
+        self._skip_remaining = 0
 
         retained_ids = select_retained_entries(entries, recent_budget=self._recent_budget)
         retained_set = set(retained_ids)
@@ -71,7 +87,20 @@ class CompactionController:
             )
 
         parent_id = self._manager.leaf_id
-        summary = await generate_summary(self._provider, self._model, removed, signal)
+        try:
+            summary = await generate_summary(self._provider, self._model, removed, signal,
+                                             checkpoint=self._checkpoint, progress=self.on_progress)
+        except RecoverableSummaryError as exc:
+            signal.raise_if_aborted()
+            if self._manager.leaf_id != parent_id:
+                raise RuntimeError("Session changed during summary generation") from exc
+            if tokens_before >= self._safe_limit:
+                raise RuntimeError(f"{exc}，剩余窗口不足以安全发送原上下文。已保留原会话。") from exc
+            self._retry_at = tokens_before + max(1, self._threshold // 12)
+            self._skip_remaining = 8
+            if self.on_progress:
+                self.on_progress(SummaryProgress(0, 0, deferred=str(exc)))
+            return None
         signal.raise_if_aborted()
         if self._manager.leaf_id != parent_id:
             raise RuntimeError("Session changed during summary generation")
@@ -86,10 +115,11 @@ class CompactionController:
         request = replace_system_messages(messages, context)
         tokens_after = estimate_request(request)
         if tokens_after >= min(tokens_before, self._threshold):
+            self._discard_checkpoint()
             raise RuntimeError("Summary did not reduce context below the compaction threshold")
         entry.tokens_after = tokens_after
         self._pending = entry
-        # No persistence here: cancellation may still win the runtime's await race.
+        # A draft may exist, but only the event commits the conversation change.
         # CodingSession commits only when it receives ContextCompactedEvent.
         return PreparedContext(messages, request, tokens_before, tokens_after)
 
@@ -101,9 +131,15 @@ class CompactionController:
         if event.messages != [item.message for item in projected]:
             raise RuntimeError("Compaction event does not match its checkpoint")
         result = self._manager.append_compaction(entry)
+        self._discard_checkpoint()
         self._pending = None
         self.last_estimate = event.tokens_after
         return result
+
+    def _discard_checkpoint(self) -> None:
+        if self._checkpoint is not None:
+            with suppress(OSError):
+                self._checkpoint.unlink(missing_ok=True)
 
     def _estimate(
         self, context: ModelContext, entries: list[ContextMessageEntry],
@@ -182,11 +218,18 @@ def select_retained_entries(entries: list[ContextMessageEntry], *, recent_budget
             index for index in range(len(entries) - 1, -1, -1)
             if isinstance(entries[index].message, UserMessage) and not entries[index].is_summary
         ), len(entries))
-    progress_indices: set[int] = set()
+    pinned_indices: set[int] = set()
+    found_progress = False
     for index in range(len(entries) - 1, task_start - 1, -1):
         message = entries[index].message
-        if not isinstance(message, ToolResultMessage) or parse_progress(message) is None:
+        if not isinstance(message, ToolResultMessage):
             continue
+        # A user's answers are task requirements even though the API carries
+        # them in a tool result. Keep each complete exchange and the latest plan.
+        if message.tool_name != AskUserTool.name or message.is_error:
+            if found_progress or parse_progress(message) is None:
+                continue
+            found_progress = True
         assistant_index = index - 1
         while assistant_index >= task_start and isinstance(entries[assistant_index].message, ToolResultMessage):
             assistant_index -= 1
@@ -194,13 +237,12 @@ def select_retained_entries(entries: list[ContextMessageEntry], *, recent_budget
             end = assistant_index + 1
             while end < len(entries) and isinstance(entries[end].message, ToolResultMessage):
                 end += 1
-            progress_indices.update(range(assistant_index, end))
-        break
+            pinned_indices.update(range(assistant_index, end))
     return [
         item.id for index, item in enumerate(entries)
         if not item.is_summary and (
             isinstance(item.message, SystemMessage) or index >= start
-            or index in progress_indices
+            or index in pinned_indices
             or (index >= task_start and isinstance(item.message, UserMessage))
         )
     ]

@@ -40,12 +40,29 @@ class SystemMessage(BaseModel):
     timestamp: int 
 
 
+UserInput = Union[str, list[ToolContent]]
+
+
 class UserMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     role: Literal["user"] = "user"
-    content: Union[str, list[ToolContent]]
+    content: UserInput
     timestamp: int
+
+    @property
+    def display_text(self) -> str:
+        if isinstance(self.content, str):
+            return self.content
+        parts = []
+        images = 0
+        for block in self.content:
+            if isinstance(block, ImageContent):
+                images += 1
+                parts.append(f"[图片 {images}]")
+            else:
+                parts.append(block.text)
+        return "".join(parts)
 
 
 class NotificationMessage(BaseModel):
@@ -127,6 +144,7 @@ class ModelSpec(BaseModel):
     base_url: str
 
     context_window: Optional[int] = Field(default=None,gt=0)
+    window_source: str = "配置"
     max_output_tokens: Optional[int] = Field(default=None,gt=0)
     supports_images: bool = False
 
@@ -151,3 +169,4 @@ class ModelOptions(BaseModel):
 
     max_output_tokens: Optional[int] = Field(default=None,gt=0)
     temperature: Optional[float] = None
+    disable_thinking: bool = False

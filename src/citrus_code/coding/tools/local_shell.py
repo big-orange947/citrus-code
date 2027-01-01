@@ -10,6 +10,7 @@ import tempfile
 from typing import BinaryIO
 
 from .operations import ShellName, ShellResult
+from .powershell_runtime import resolve_powershell
 from .processes import find_executable, spawn_process, stop_process
 
 
@@ -22,7 +23,7 @@ class LocalShellOperations:
         script_path: Optional[Path],
     ) -> list[str]:
         if shell == "powershell":
-            executable = shell_path or shutil.which("pwsh") or find_executable("powershell")
+            executable = shell_path or resolve_powershell().path
             if script_path is None:
                 raise ValueError("PowerShell requires a script file")
             encoded_path = base64.b64encode(str(script_path).encode("utf-8")).decode("ascii")

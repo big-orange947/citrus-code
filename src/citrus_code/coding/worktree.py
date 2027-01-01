@@ -52,13 +52,34 @@ class Worktree:
             await asyncio.gather(task, return_exceptions=True)
             raise
 
-    def create(self) -> None:
+    def _open_repo(self) -> None:
         git = Path(find_executable("git")).resolve()
         if git.is_relative_to(self.root):
             raise PermissionError("不能使用项目目录内的 Git 可执行文件")
         self._git_path = str(git)
         if self._git(self.root, "rev-parse", "--show-prefix").strip():
             raise ValueError("worktree 模式请从 Git 仓库根目录启动")
+
+    def resume(self, directory: Path, base: str) -> None:
+        self._open_repo()
+        if (directory.parent != Path(tempfile.gettempdir()).resolve()
+                or not directory.name.startswith("citrus-agent-")
+                or not directory.is_dir() or directory.resolve() != directory):
+            raise ValueError("原隔离工作树不存在或路径已变化，拒绝接管")
+        entries = self._git(self.root, "worktree", "list", "--porcelain", "-z").split(b"\0\0")
+        for entry in entries[1:]:
+            lines = entry.split(b"\0")
+            if (lines[0].startswith(b"worktree ") and Path(os.fsdecode(lines[0][9:])) == directory
+                    and b"detached" in lines and b"HEAD " + base.encode() in lines
+                    and not any(line.startswith((b"locked", b"prunable")) for line in lines)):
+                break
+        else:
+            raise ValueError("隔离工作树不属于原仓库或基线已改变")
+        self.base = base
+        self.directory = directory
+
+    def create(self) -> None:
+        self._open_repo()
         self.base = self._git(self.root, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
         directory = Path(tempfile.mkdtemp(prefix="citrus-agent-")).resolve()
         try:
@@ -128,6 +149,7 @@ class Worktree:
             self._git(self.root, "apply", "--check", "--whitespace=nowarn", "-", data=data)
         except ValueError as exc:
             raise ValueError(f"目标文件与隔离基线冲突，未应用补丁。{exc}") from exc
-        self._git(self.root, "apply", "--whitespace=nowarn", "-", data=data)
+        with workspace.record_changes({self.root / name: None for name in self.files}):
+            self._git(self.root, "apply", "--whitespace=nowarn", "-", data=data)
         workspace.mark_changed(self.files)
         self.applied = True

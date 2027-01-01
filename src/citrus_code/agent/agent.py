@@ -10,6 +10,7 @@ from ..ai.types import (
     ModelOptions,
     ModelSpec,
     SystemMessage,
+    UserInput,
     UserMessage,
 )
 from .cancellation import AbortSignal
@@ -96,7 +97,7 @@ class Agent:
         runner.get_definitions()
         self._runner = runner
 
-    def steer(self, text: str) -> None:
+    def steer(self, text: UserInput) -> None:
         message = self._create_user_message(text)
 
         self._steering_queue.enqueue(message)
@@ -154,9 +155,9 @@ class Agent:
 
     def _create_user_message(
         self,
-        text: str,
+        text: UserInput,
     ) -> UserMessage:
-        if not text.strip():
+        if not text or (isinstance(text, str) and not text.strip()):
             raise ValueError(
                 "The message must not be empty"
             )
@@ -166,9 +167,16 @@ class Agent:
             timestamp=int(time.time() * 1000),
         )
 
-    async def prompt(
+    def prompt(self, text: UserInput) -> AsyncGenerator[AgentEvent, None]:
+        return self._run(self._create_user_message(text))
+
+    def resume(self) -> AsyncGenerator[AgentEvent, None]:
+        """Restart the loop at the current history tail without fabricating input."""
+        return self._run(None)
+
+    async def _run(
         self,
-        text: str,
+        message: Optional[UserMessage],
     ) -> AsyncGenerator[AgentEvent, None]:
         if self.state.is_running:
             raise RuntimeError(
@@ -176,7 +184,8 @@ class Agent:
                 "Use steer() or follow_up() to queue messages."
             )
 
-        message = self._create_user_message(text)
+        if message is None and not self.state.messages:
+            raise ValueError("Cannot resume an empty history")
 
         signal = AbortSignal()
         self._abort_signal = signal
@@ -187,7 +196,8 @@ class Agent:
         self.state.error_message = None
 
         try:
-            self.state.messages.append(message)
+            if message is not None:
+                self.state.messages.append(message)
 
             stream = agent_loop(
                 provider=self._provider,

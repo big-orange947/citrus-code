@@ -214,22 +214,26 @@ version = "1.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
+    { name = "jsonschema", marker = "python_full_version >= '3.10'" },
     { name = "mcp", marker = "python_full_version >= '3.10'" },
     { name = "prompt-toolkit", version = "3.0.52", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.10'" },
     { name = "prompt-toolkit", version = "3.0.53", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
     { name = "pydantic" },
     { name = "pyyaml" },
+    { name = "referencing", marker = "python_full_version >= '3.10'" },
     { name = "rich" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.28.1" },
+    { name = "jsonschema", marker = "python_full_version >= '3.10'", specifier = ">=4.18,<5" },
     { name = "mcp", marker = "python_full_version >= '3.10'", specifier = ">=1.30,<2" },
     { name = "prompt-toolkit", marker = "python_full_version < '3.10'", specifier = "==3.0.52" },
     { name = "prompt-toolkit", marker = "python_full_version >= '3.10'", specifier = "==3.0.53" },
     { name = "pydantic", specifier = ">=2,<3" },
     { name = "pyyaml", specifier = ">=6,<7" },
+    { name = "referencing", marker = "python_full_version >= '3.10'", specifier = ">=0.30,<1" },
     { name = "rich", specifier = "==14.2.0" },
 ]
 

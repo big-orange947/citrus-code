@@ -1,22 +1,16 @@
 """CLI session discovery, launch settings, and an OS-held writer lock."""
 from typing import Optional
 
-import os
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..ai.types import TextContent
-from ..coding.session import SessionConflictError, SessionManager
-
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
+from ..ai.types import TextContent, UserMessage
+from ..coding.session import ModelChangeEntry, SessionConflictError, SessionManager
+from ..coding.session.manager import CONTINUABLE_TASK_STATES
+from ..coding.session.lease import session_lease as session_lease
 
 
 ShellName = Literal["bash", "powershell"]
@@ -60,11 +54,22 @@ class SessionOverview:
     error: Optional[str] = None
     title: str = ""
 
+    @property
+    def can_continue(self) -> bool:
+        # A still-running record is reconciled only after obtaining the writer lock.
+        return self.task_status == "running" or self.task_status in CONTINUABLE_TASK_STATES
+
 
 def recent_sessions(directory: Path, *, exclude: Optional[Path] = None,
                     limit: int = 8) -> list[SessionOverview]:
-    """Read recent session summaries without taking ownership or changing them."""
+    return scan_sessions(directory, exclude=exclude, limit=limit)[0]
+
+
+def scan_sessions(directory: Path, *, cwd: Optional[Path] = None, exclude: Optional[Path] = None,
+                  limit: int = 8) -> tuple[list[SessionOverview], Optional[tuple[str, str]]]:
+    """Read summaries and the last model for this workspace in one pass."""
     result: list[SessionOverview] = []
+    last_model = None
     for path in session_paths(directory):
         if exclude is not None and path.resolve() == exclude.resolve():
             continue
@@ -72,10 +77,11 @@ def recent_sessions(directory: Path, *, exclude: Optional[Path] = None,
             manager = SessionManager.load(path)
             messages = []
             title = ""
-            for message in manager.build_context().messages:
+            context = manager.build_context()
+            for message in context.messages:
                 if message.role not in ("user", "assistant"):
                     continue
-                content = message.content
+                content = message.display_text if isinstance(message, UserMessage) else message.content
                 text = content if isinstance(content, str) else " ".join(
                     part.text for part in content if isinstance(part, TextContent)
                 )
@@ -85,6 +91,13 @@ def recent_sessions(directory: Path, *, exclude: Optional[Path] = None,
                         title = text
                     messages.append(("你：" if message.role == "user" else "Citrus：") + text)
             task = manager.current_task()
+            if (last_model is None and cwd is not None and context.provider and context.provider != "fake"
+                    and context.model_id and Path(manager.header.cwd).resolve() == cwd):
+                # An empty launch records a default too. Only an explicit switch
+                # should count when the user leaves without sending a message.
+                if messages or task or any(isinstance(entry, ModelChangeEntry) and entry.parent_id is not None
+                                            for entry in manager.get_branch()):
+                    last_model = (context.provider, context.model_id)
             if not messages and task is None:
                 continue
             result.append(SessionOverview(path, tuple(messages[-6:]), task[1] if task else None, title=title))
@@ -92,32 +105,4 @@ def recent_sessions(directory: Path, *, exclude: Optional[Path] = None,
             result.append(SessionOverview(path, (), None, type(exc).__name__))
         if len(result) >= limit:
             break
-    return result
-
-
-@contextmanager
-def session_lease(path: Path) -> Iterator[None]:
-    """The persistent lock file is reused; the OS releases locks on process exit."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix(".jsonl.lock").open("a+b") as file:
-        try:
-            if os.fstat(file.fileno()).st_size == 0:
-                file.write(b"\0")
-                file.flush()
-            file.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise RuntimeError(
-                f"无法取得会话写入锁，文件可能已由另一个 CLI 使用：{path}"
-            ) from exc
-        try:
-            yield
-        finally:
-            file.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(file.fileno(), fcntl.LOCK_UN)
+    return result, last_model

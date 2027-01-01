@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from ...agent.types import ToolExecutionResult
 from ...ai.types import TextContent, ToolDefinition
+from .edit_text import line_changes
 from .local_files import LocalFileOperations
 from .operations import FileOperations
 
@@ -71,11 +72,29 @@ class WriteTool:
         path: str,
         args: WriteArguments,
     ) -> ToolExecutionResult:
+        data = args.content.encode("utf-8")
+        before = None
         with self._ops.mutation(path):
             self._ops.mkdir_parent(path)
-            self._ops.write_bytes(path, args.content.encode("utf-8"))
+            # A missing or unreadable baseline must never prevent a write.
+            try:
+                if isinstance(self._ops, LocalFileOperations):
+                    target = Path(path)
+                    if not target.exists():
+                        before = b""
+                    elif target.is_file() and target.stat().st_size <= 4 * 1024 * 1024:
+                        before = self._ops.read_bytes(path)
+            except OSError:
+                pass
+            self._ops.write_bytes(path, data)
             characters_written = len(args.content)
 
+        details: dict[str, JsonValue] = {"path": str(path), "characters_written": characters_written}
+        if before is not None and b"\0" not in before and b"\0" not in data:
+            try:
+                details["line_changes"] = {args.path: line_changes(before, data)}
+            except UnicodeDecodeError:
+                pass
         return ToolExecutionResult(
             content=[
                 TextContent(
@@ -86,8 +105,5 @@ class WriteTool:
                     )
                 )
             ],
-            details={
-                "path": str(path),
-                "characters_written": characters_written,
-            },
+            details=details,
         )

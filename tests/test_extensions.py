@@ -18,6 +18,8 @@ from citrus_code.ai.types import AssistantMessage, ModelContext, ModelSpec, Syst
 from citrus_code.cli.commands import SlashCommandCompleter
 from citrus_code.cli.terminal import InteractiveTerminal
 from citrus_code.coding.extensions import ExtensionPreferences
+from citrus_code.coding.coding_session import CodingSession
+from citrus_code.coding.session import SessionManager
 from citrus_code.coding.mcp import MCPManager
 from citrus_code.coding.skill_hooks import SkillHooks
 from citrus_code.coding.skills import SkillManager
@@ -120,6 +122,15 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(events[-1].reason, "stop")
                 tool_result = next(m for m in agent.state.messages if isinstance(m, ToolResultMessage))
                 self.assertEqual(tool_result.content[0].text, "3")
+                deferred = CodingSession(provider, model, manager.tools, SessionManager(cwd), defer_mcp=True)
+                runner = deferred.agent._runner
+                search = await runner.execute(ToolCall(id="search", name="tool_search", arguments={"query": "counter"}))
+                hit = json.loads(search.message.content[0].text)["results"][0]
+                self.assertEqual(hit["name"], "mcp_test_counter")
+                called = await runner.execute(ToolCall(id="call", name="tool_call",
+                                                       arguments={"name": hit["name"], "arguments": {}}))
+                self.assertEqual(called.message.content[0].text, "4")
+                await deferred.subagents.close()
                 session = Mock()
                 session.has_queued_messages.return_value = False
                 terminal = InteractiveTerminal(session, Mock(), mcp=manager)

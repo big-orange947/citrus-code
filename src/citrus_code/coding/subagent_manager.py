@@ -15,12 +15,15 @@ from ..agent.events import (
 )
 from ..ai.types import NotificationMessage, Usage
 from .progress import ProgressUpdate, parse_progress
+from .background_shell import ShellJobs
+from .session.checkpoints import ChildRun
 from .workspace import SharedWorkspace
 from .worktree import Worktree
 
 MAX_SUBAGENTS = 5
 MAX_MESSAGE_LENGTH = 4000
 Status = Literal["running", "completed", "failed", "cancelled"]
+AgentKind = Literal["explore", "general", "executor"]
 
 
 def child_notification(source_id: str, number: int, status: str, result: str) -> NotificationMessage:
@@ -36,7 +39,7 @@ class ChildTask:
     description: str
     path: Path
     background: bool
-    kind: Literal["explore", "general"] = "explore"
+    kind: AgentKind = "explore"
     write_paths: tuple[str, ...] = ()
     changed_files: list[str] = field(default_factory=list)
     slot: int = 0
@@ -54,6 +57,9 @@ class ChildTask:
     progress: Optional[ProgressUpdate] = None
     sent: int = 0
     delivered: int = 0
+    checkpoint: Optional[ChildRun] = None
+    prior_turns: int = 0
+    validated: bool = False
     _early_messages: list[str] = field(default_factory=list, repr=False)
     _steer: Optional[Callable[[str], None]] = field(default=None, repr=False)
 
@@ -96,7 +102,7 @@ class ChildTask:
 
     def record(self, event: AgentEvent) -> None:
         if isinstance(event, TurnStartEvent):
-            self.turns = event.turn
+            self.turns = self.prior_turns + event.turn
             self.phase = "requesting"
         elif isinstance(event, ModelEvent):
             phase = {"retry": "retrying", "reasoning_delta": "thinking",
@@ -140,15 +146,23 @@ class SubagentManager:
         self._notifications: list[NotificationMessage] = []
         self._wake = asyncio.Event()
         self._steered = asyncio.Event()
+        self.shells = ShellJobs(self._wake, self._steered)
         self._counter = 0
         self.listener: Optional[Callable[[ChildTask], None]] = None
+        self.restore: Optional[Callable[[], None]] = None
+
+    def reserve_number(self, number: int) -> None:
+        self._counter = max(self._counter, number)
+
+    def report(self, source: str, number: int, status: str, detail: str) -> None:
+        self._notifications.append(child_notification(source, number, status, detail))
 
     def list(self) -> list[ChildTask]:
         return list(self._records.values())
 
     def get(self, number: int) -> ChildTask:
         if number not in self._records:
-            raise ValueError("没有这个子智能体，请用 /agents 查看编号。")
+            raise ValueError("没有这个子智能体，请核对任务编号。")
         return self._records[number]
 
     def _publish(self, record: ChildTask) -> None:
@@ -161,14 +175,19 @@ class SubagentManager:
 
     def spawn(self, description: str, path: Path, background: bool,
               run: Callable[[ChildTask], Coroutine[object, object, str]], *,
-              kind: Literal["explore", "general"] = "explore", write_paths: tuple[str, ...] = (),
-              isolation: Literal["shared", "worktree"] = "shared") -> ChildTask:
+              kind: AgentKind = "explore", write_paths: tuple[str, ...] = (),
+              shells: tuple[str, ...] = (),
+              isolation: Literal["shared", "worktree"] = "shared",
+              durable: bool = False, resume: Optional[ChildRun] = None) -> ChildTask:
         if len(self._running) >= MAX_SUBAGENTS:
             raise ValueError(f"最多同时运行 {MAX_SUBAGENTS} 个子智能体，请等待已有任务完成。")
         used = {self._records[n].slot for n in self._running}
         slot = next((self._counter + i) % MAX_SUBAGENTS for i in range(MAX_SUBAGENTS)
                     if (self._counter + i) % MAX_SUBAGENTS not in used)
-        record = ChildTask(self._counter + 1, description, path, background, kind, write_paths, slot=slot)
+        number = resume.number if resume else self._counter + 1
+        if number in self._records:
+            raise ValueError("子任务编号重复")
+        record = ChildTask(number, description, path, background, kind, write_paths, slot=slot)
         if isolation == "worktree":
             if self.workspace is None or kind != "general" or not write_paths:
                 raise ValueError("worktree 仅支持指定了 write_paths 的 general 任务")
@@ -177,12 +196,17 @@ class SubagentManager:
         elif self.workspace is not None and write_paths:
             self.workspace.claim(record.number, write_paths)
         try:
+            if durable:
+                record.checkpoint = resume or ChildRun(number=number, source_id=path.stem, shells=list(shells))
+                if resume:
+                    resume.resumes += 1
+                record.checkpoint.save(path)
             task = asyncio.create_task(run(record))
         except BaseException:
             if self.workspace is not None and write_paths and record.worktree is None:
                 self.workspace.release(record.number)
             raise
-        self._counter = record.number
+        self.reserve_number(record.number)
         self._records[record.number] = record
         self._running[record.number] = task
         # The callback also runs if cancelled before the coroutine first starts.
@@ -196,6 +220,8 @@ class SubagentManager:
         if self.workspace is not None and record.write_paths and record.worktree is None:
             self.workspace.release(record.number)
         record.ended = time.monotonic()
+        if record.kind == "executor" and self.workspace is not None:
+            self.workspace.mark_changed(tuple(record.changed_files))
         try:
             record.result = task.result()
             record.status = "completed"
@@ -207,6 +233,15 @@ class SubagentManager:
             record.result = f"{type(exc).__name__}: {exc}"[:1200]
         record.phase = record.status
         note = ""
+        if record.checkpoint:
+            if record.status == "cancelled" and record.checkpoint.status != "cancelled":
+                record.checkpoint.status = "interrupted"
+            else:
+                record.checkpoint.status = record.status
+            try:
+                record.checkpoint.save(record.path)
+            except OSError as exc:
+                record.result += f"\n保存子任务状态失败：{exc}"
         if record.worktree is not None:
             tree = record.worktree
             note = "隔离任务，交付时未应用到主目录。"
@@ -243,7 +278,12 @@ class SubagentManager:
     async def cancel(self, number: int) -> None:
         record = self.get(number)
         task = self._running.get(number)
-        if task is None or record.phase in ("cancelling", "finishing") or not task.cancel():
+        if task is None or task.done() or record.phase in ("cancelling", "finishing"):
+            raise ValueError("该子智能体已经结束。")
+        if record.checkpoint:
+            record.checkpoint.status = "cancelled"
+            record.checkpoint.save(record.path)
+        if not task.cancel():
             raise ValueError("该子智能体已经结束。")
         record.phase = "cancelling"
         await self.join(number)
@@ -279,16 +319,21 @@ class SubagentManager:
             await asyncio.gather(interrupt, return_exceptions=True)
 
     def pending(self) -> bool:
-        return bool(self._running or self._notifications)
+        return bool(self._running or self._notifications or self.shells.pending())
 
     def drain(self) -> list[NotificationMessage]:
         self._wake.clear()
         self._steered.clear()
         notifications, self._notifications = self._notifications, []
+        notifications.extend(self.shells.drain())
         return notifications
 
     async def wait(self) -> None:
-        if self._running:
+        if self.shells.ready() or self._notifications:
+            return
+        if self.shells.pending():
+            self._notifications.extend(await self.shells.wait_for_activity())
+        elif self._running:
             await self._wake.wait()
 
     def wake(self) -> None:
@@ -302,5 +347,6 @@ class SubagentManager:
             record = self._records[number]
             if record.phase not in ("cancelling", "finishing") and task.cancel():
                 record.phase = "cancelling"
+        await self.shells.close()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)

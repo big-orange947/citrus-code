@@ -135,8 +135,7 @@ class ControlTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status["messages"], {"sent": 2, "delivered_through": 0, "queued": 2})
             self.assertEqual(status["phase"], "requesting")
             self.assertNotIn("progress", status)
-            await self.ui._command("/agents 1")
-            self.assertIn("已送达 0/2", self.console.rich.file.getvalue())
+            self.assertIn("已排队", self.console.rich.file.getvalue())
             self.session.steer("review now")
             await asyncio.wait_for(self.provider.waiting.wait(), 5)
             request = self.provider.parents[2]

@@ -29,6 +29,17 @@ class StatusBarTest(unittest.TestCase):
     def toolbar(self):
         return "".join(text for _, text in self.terminal._toolbar())
 
+    def test_compact_context_usage_and_window(self):
+        self.terminal.session.compaction = SimpleNamespace(last_estimate=7700)
+        for tokens, label in ((128000, "128k"), (999999, "999.999k"), (1000000, "1M"),
+                              (1048576, "1M"), (1050000, "1M"), (2000000, "2M")):
+            with self.subTest(tokens=tokens):
+                self.console.set_model(model().model_copy(update={
+                    "context_window": tokens, "window_source": "型号估算",
+                }), None)
+                self.assertIn(f"上下文 7.7k / {label}", self.toolbar())
+                self.assertEqual(self.console.context_window, tokens)
+
     def test_model_name_cache_and_missing_data(self):
         self.assertIn("DeepSeek V4.1 Flash", self.toolbar())
         self.assertNotIn("缓存命中", self.toolbar())

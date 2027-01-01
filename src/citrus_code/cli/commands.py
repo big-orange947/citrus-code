@@ -24,13 +24,13 @@ class Command:
 COMMANDS = (
     Command("/help", "显示帮助"),
     Command("/status", "查看运行状态、模型和消息队列"),
-    Command("/agents", "查看、引导、取消子任务或管理补丁", "[编号|send 编号 消息|cancel 编号|diff 编号|apply 编号]"),
     Command("/memory", "查看记忆与候选，确认或拒绝", "[pending|approve ID|reject ID|review]"),
-    Command("/model", "选择模型；reload 重新读取配置文件", "[供应商/模型ID]"),
+    Command("/model", "选择供应商和模型，或添加中转站", "[供应商/模型ID]"),
     Command("/effort", "设置思考强度", "[low|high|max]"),
     Command("/skill", "查看和管理 Skill", "[list|reload|enable|disable|add|remove] [参数]"),
     Command("/mcp", "查看或管理 MCP 服务", "[list|reload|enable|disable|add|remove|config] [参数]"),
     Command("/history", "显示当前分支的对话"),
+    Command("/rewind", "预览检查点，回退文件或对话", "[files|chat|both] [序号]"),
     Command("/sessions", "恢复最近会话"),
     Command("/resume", "选择并打开最近会话", "<序号>"),
     Command("/continue", "继续当前会话中断的任务"),
@@ -83,7 +83,7 @@ def is_agent_input(document: Document) -> bool:
     return (
         document.text.startswith("/agents ")
         and document.cursor_position == len(document.text)
-        and re.fullmatch(r"(?:(?:send|cancel|diff|apply) )?[0-9]*", document.text[len("/agents "):]) is not None
+        and re.fullmatch(r"(?:send|cancel|diff|apply) [0-9]*", document.text[len("/agents "):]) is not None
     )
 
 
@@ -92,7 +92,7 @@ def is_skill_input(document: Document) -> bool:
 
 
 class SlashCommandCompleter(Completer):
-    def __init__(self, models: Optional[Callable[[], Iterable[tuple[str, str]]]] = None,
+    def __init__(self, models: Optional[Callable[[str], Iterable[tuple[str, str, str]]]] = None,
                  skills: Optional[Callable[[], Iterable[tuple[str, str]]]] = None,
                  sessions: Optional[Callable[[], Iterable[tuple[str, str]]]] = None,
                  agents: Optional[Callable[[str], Iterable[tuple[str, AnyFormattedText]]]] = None) -> None:
@@ -139,11 +139,14 @@ class SlashCommandCompleter(Completer):
         if is_model_input(document):
             prefix = document.text[len("/model "):]
             if self._models is not None:
-                for reference, description in self._models():
-                    if prefix.lower() in reference.lower():
-                        yield Completion(reference, start_position=-len(prefix), display=reference, display_meta=description)
-            if "reload".startswith(prefix):
+                for reference, label, description in self._models(prefix):
+                    yield Completion(reference, start_position=-len(prefix), display=label, display_meta=description)
+            if prefix and "reload".startswith(prefix):
                 yield Completion("reload", start_position=-len(prefix), display_meta="重新读取模型配置")
+            if prefix and "import".startswith(prefix):
+                yield Completion("import", start_position=-len(prefix), display_meta="导入 New API 连接")
+            if prefix and "context".startswith(prefix):
+                yield Completion("context", start_position=-len(prefix), display_meta="查看窗口或设置 128k、auto")
             return
         prefix = document.text
         for command in COMMANDS:

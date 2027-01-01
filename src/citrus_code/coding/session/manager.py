@@ -24,6 +24,10 @@ from .types import (
 )
 
 
+# Preserve the original stop reason on disk. Both states need an explicit /continue.
+CONTINUABLE_TASK_STATES = ("interrupted", "aborted")
+
+
 class SessionManager:
     def __init__(self, cwd: Path) -> None:
         self._header = SessionHeader(
@@ -149,11 +153,15 @@ class SessionManager:
             task: Optional[tuple[str, str]] = None
             for entry in self._get_branch(self._leaf_id):
                 if isinstance(entry, SessionMessageEntry) and entry.task_start:
-                    task = (str(entry.message.content), "running")
+                    assert isinstance(entry.message, UserMessage)
+                    task = (entry.message.display_text, "running")
                 elif isinstance(entry, RuntimeEntry) and entry.kind == "task_end" and task is not None:
                     task = (task[0], entry.reason or "error")
+                elif isinstance(entry, RuntimeEntry) and entry.kind == "task_resume" and task is not None:
+                    task = (task[0], "running")
+                # Older logs used a non-task user message as the resume boundary.
                 elif (isinstance(entry, SessionMessageEntry) and isinstance(entry.message, UserMessage)
-                      and not entry.task_start and task is not None and task[1] == "interrupted"):
+                      and not entry.task_start and task is not None and task[1] in CONTINUABLE_TASK_STATES):
                     task = (task[0], "running")
             return task
 

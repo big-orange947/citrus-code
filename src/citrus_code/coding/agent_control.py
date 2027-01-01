@@ -62,7 +62,7 @@ def _summary(record: ChildTask) -> dict[str, JsonValue]:
 def _status(record: ChildTask) -> dict[str, JsonValue]:
     result = _summary(record)
     result.update({
-        "phase": record.phase, "turns": record.turns, "tool_calls": record.tool_calls,
+        "subagent_type": record.kind, "phase": record.phase, "turns": record.turns, "tool_calls": record.tool_calls,
         "active_tools": list(record.active_tools.values()),
         "isolation": "worktree" if record.worktree else "shared",
         "changed_files": list(record.changed_files),

@@ -14,8 +14,10 @@ import httpx
 
 from ..ai.providers.fake import FakeProvider
 from ..coding.coding_session import CodingSession
+from ..coding.ask_user import AskUserTool
 from ..coding.project_context import load_project_context
 from ..coding.session import SessionManager
+from ..coding.session.manager import CONTINUABLE_TASK_STATES
 from ..coding.session.recovery import recover_interrupted_task, recover_pending_tools
 from ..coding.extensions import ExtensionPreferences
 from ..coding.mcp import MCPManager
@@ -25,7 +27,9 @@ from ..coding.memory_review import MemoryReview
 from ..ai.types import SystemMessage
 from ..coding.subagent import DelegateTool
 from ..coding.agent_control import AgentControlTool
-from ..coding.tools import READ_ONLY_TOOLS
+from ..coding.tools import DEFAULT_CODING_TOOLS, READ_ONLY_TOOLS
+from ..coding.tools.web import WebFetch, WebSearch
+from ..coding.tools.lsp import LspTool, discover
 from ..coding.workspace import SharedWorkspace
 from ..settings import SettingsStore
 from .models import ModelController
@@ -39,7 +43,7 @@ from .session_files import (
     save_settings,
     session_lease,
     session_paths,
-    recent_sessions,
+    scan_sessions,
 )
 from .terminal import InteractiveTerminal, ResumeRequest, cancel_on_sigint, run_turn
 
@@ -126,11 +130,11 @@ def choose_tools(options: Options, default_shell: Optional[ShellName] = None) ->
     if options.tools == "read-only":
         names = list(READ_ONLY_TOOLS)
     elif options.tools == "all":
-        names = ["read", "bash", "edit", "write", "grep", "find", "ls"]
+        names = list(DEFAULT_CODING_TOOLS)
         if os.name == "nt":
             names.append("powershell")
     else:
-        names = ["read", shell, "edit", "write"]
+        names = [shell if name == "bash" else name for name in DEFAULT_CODING_TOOLS]
     return LaunchSettings(shell=shell, tools=names)
 
 
@@ -166,7 +170,9 @@ async def _run_application_once(options: Options) -> Union[int, ResumeRequest]:
         list_sessions(directory)
         return 0
 
-    recent = recent_sessions(directory) if options.resume is None and options.prompt is None else []
+    recent, last_model = [], None
+    if options.resume is None and options.prompt is None:
+        recent, last_model = scan_sessions(directory, cwd=launch_cwd)
 
     console = Console(options.verbose, max_output_tokens=options.max_output_tokens)
     async with AsyncExitStack() as resources:
@@ -231,10 +237,22 @@ async def _run_application_once(options: Options) -> Union[int, ResumeRequest]:
             model = fake_provider.get_models()[0]
             if options.model is not None and options.model not in {model.id, "fake/" + model.id}:
                 raise ValueError("离线模式的模型 ID 为 fake-text")
+            provider = fake_provider
+        elif last_model and options.model is None and options.provider is None:
+            previous_provider, previous_id = last_model
+            try:
+                model = models.resolve(f"{previous_provider}/{previous_id}", provider_id=previous_provider)
+                if model.id != previous_id:
+                    raise ValueError("上次使用的模型已移除")
+                provider = models.provider(model)
+            except ValueError:
+                model = models.resolve()
+                provider = models.provider(model)
+                console.note(f"上次使用的模型不可用，已切换到 {model.provider}/{model.id}。")
         else:
             reference = options.model or (f"{context.provider}/{context.model_id}" if context.provider else None)
             model = models.resolve(reference, provider_id=options.provider)
-        provider = models.provider(model)
+            provider = models.provider(model)
 
         memory = MemoryStore(cwd, sessions=path.parent)
         if options.resume is None:
@@ -250,14 +268,31 @@ async def _run_application_once(options: Options) -> Union[int, ResumeRequest]:
             context.provider != model.provider or context.model_id != model.id
         ):
             raise ValueError("恢复时先使用会话记录的模型；进入 CLI 后可通过 /model 切换。")
-        workspace = SharedWorkspace(cwd, settings.tools)
-        builtin_tools = workspace.tools()
+        workspace = SharedWorkspace(cwd, settings.tools, powershell=models.powershell)
+        builtin_tools = workspace.tools(include_patch=True)
+        if options.prompt is None and not fake:
+            builtin_tools.append(AskUserTool(console.questions.ask))
         builtin_tools.extend([RecallTool(memory), RecallTool(memory, sessions=True)])
         if set(settings.tools) != set(READ_ONLY_TOOLS):
             builtin_tools.append(RememberTool(memory, manager))
+            if models.settings.lsp.enabled:
+                commands = await asyncio.to_thread(discover, workspace.root, models.settings.lsp.servers)
+                if commands:
+                    lsp = LspTool(workspace.root, commands, auto_diagnostics=models.settings.lsp.auto_diagnostics)
+                    resources.push_async_callback(lsp.close)
+                    builtin_tools.append(lsp)
+            if models.settings.web.enabled:
+                key = models.settings.web.tavily_api_key
+                builtin_tools.append(WebFetch(key, proxy=models.settings.web.proxy))
+                if key.get_secret_value().strip():
+                    builtin_tools.append(WebSearch(key, proxy=models.settings.web.proxy))
         tools = builtin_tools + mcp.tools
+        # Persist only the selected workspace tools. Recompute optional local
+        # capabilities on resume and keep them in the prompt across model switches.
+        models.tool_names = [t.name for t in builtin_tools if not isinstance(t, (WebFetch, WebSearch))]
         system_prompt = build_system_prompt(
-            cwd, settings.tools, context_files,
+            cwd, models.tool_names, context_files,
+            powershell=models.powershell,
             model_id=f"{model.provider}/{model.id}", supports_images=model.supports_images,
         ) + models.memory_snapshot
         if options.resume is None:
@@ -271,7 +306,7 @@ async def _run_application_once(options: Options) -> Union[int, ResumeRequest]:
             system_prompt=system_prompt,
             hooks=models.hooks(model),
             options=models.options(model),
-            max_turns=options.max_turns,
+            max_turns=options.max_turns, durable_shells=True, defer_mcp=True,
             workspace=workspace,
         )
         if not fake:
@@ -284,10 +319,11 @@ async def _run_application_once(options: Options) -> Union[int, ResumeRequest]:
         session.replace_tools(builtin_tools + mcp.tools)
         console.set_model(model, models.options(model).max_output_tokens)
         current_task = manager.current_task()
-        if current_task is not None and current_task[1] == "interrupted":
-            resume_hint = "任务已中断，输入 /continue 继续。"
-        elif recent and recent[0].task_status in ("running", "interrupted"):
-            resume_hint = "发现未完成任务，输入 /continue 继续。"
+        if current_task is not None and current_task[1] in CONTINUABLE_TASK_STATES:
+            resume_hint = "任务已停止，输入 /continue 继续。"
+        elif recent and recent[0].can_continue:
+            resume_hint = ("上次任务已手动停止，输入 /continue 继续。"
+                           if recent[0].task_status == "aborted" else "发现未完成任务，输入 /continue 继续。")
         else:
             resume_hint = ""
         console.welcome(
@@ -299,10 +335,10 @@ async def _run_application_once(options: Options) -> Union[int, ResumeRequest]:
             console.note(f"[恢复] 已处理 {recovered} 个缺少结果的工具调用，请检查恢复内容。")
         if interrupted:
             console.note("[恢复] 上次任务中断；请检查实际状态后继续。")
-        if current_task is not None and current_task[1] == "interrupted":
-            console.note("输入 /history 查看对话，或输入 /continue 继续中断任务。")
-        if recent and recent[0].task_status in ("running", "interrupted"):
-            console.note("发现未完成或已中断的会话。输入 /continue 继续。")
+        if current_task is not None and current_task[1] in CONTINUABLE_TASK_STATES:
+            console.note("输入 /history 查看对话，或输入 /continue 继续上次任务。")
+        elif resume_hint:
+            console.note(resume_hint)
         if options.resume is not None and manager.header.version == 1:
             console.note("[恢复] 旧版会话继续使用原格式，不记录任务状态和工具执行意图。")
         for diagnostic in skills.diagnostics:

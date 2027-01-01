@@ -3,7 +3,23 @@
 from ...ai.types import SystemMessage, UserMessage
 from ..history import get_pending_tool_calls
 import json
-from .types import CompactionEntry, ContextMessageEntry, SessionEntry, SessionMessageEntry
+from .types import CompactionEntry, ContextMessageEntry, RuntimeEntry, SessionEntry, SessionMessageEntry
+
+
+def legacy_resume_ids(branch: list[SessionEntry]) -> set[str]:
+    """Identify generated prompts at old resume boundaries without touching real input."""
+    prompts = (
+        "请继续上次中断的任务。先检查当前工作区和已有工具结果；"
+        "对于执行状态未知的工具调用，先核实实际状态，再决定如何继续。",
+        "继续此前的子任务。检查上次工具结果和磁盘状态，修改前重新读取文件，不要重复已完成的操作。",
+    )
+    return {
+        entry.id for previous, entry in zip(branch, branch[1:])
+        if isinstance(previous, RuntimeEntry) and previous.kind == "task_end"
+        and previous.reason == "interrupted" and isinstance(entry, SessionMessageEntry)
+        and not entry.task_start and isinstance(entry.message, UserMessage)
+        and entry.message.content in prompts
+    }
 
 
 def summary_message(entry: CompactionEntry, sources: dict[str, str]) -> UserMessage:
@@ -58,4 +74,6 @@ def project_context_entries(branch: list[SessionEntry]) -> list[ContextMessageEn
             if get_pending_tool_calls([item.message for item in projected]):
                 raise ValueError("Compaction retained an incomplete tool interaction")
             active = projected
-    return active
+    # Validate historical compaction references before hiding old generated messages.
+    hidden = legacy_resume_ids(branch)
+    return [item for item in active if item.id not in hidden] if hidden else active

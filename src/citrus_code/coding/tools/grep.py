@@ -13,6 +13,9 @@ from .operations import SearchMatch, SearchOperations
 from .truncate import DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, truncate_text
 
 
+SEARCH_TIMEOUT_SECONDS = 30
+
+
 class GrepArguments(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -29,7 +32,7 @@ class GrepTool:
     name: str = "grep"
     description: str = (
         "Search file contents using regex or literal text. Respects .gitignore, "
-        "includes hidden files, and returns paths with line numbers. Default limit "
+        "includes hidden files except Git metadata and Citrus sessions, and returns paths with line numbers. Default limit "
         "is 100 matching lines, with a 50KB output cap and 500 characters per line."
     )
 
@@ -50,14 +53,27 @@ class GrepTool:
         args = GrepArguments.model_validate(arguments)
         root = await asyncio.to_thread(self._ops.resolve_path, args.path, self._cwd)
         matches: list[SearchMatch] = []
-        async with aclosing(self._ops.grep(
-            args.pattern, root, cwd=self._cwd,
-            glob=args.glob, ignore_case=args.ignore_case, literal=args.literal,
-        )) as stream:
-            async for match in stream:
-                matches.append(match)
-                if len(matches) >= args.limit:
-                    break
+
+        async def collect() -> None:
+            async with aclosing(self._ops.grep(
+                args.pattern, root, cwd=self._cwd,
+                glob=args.glob, ignore_case=args.ignore_case, literal=args.literal,
+            )) as stream:
+                async for match in stream:
+                    matches.append(match)
+                    if len(matches) >= args.limit:
+                        break
+
+        details: dict[str, JsonValue] = {}
+        notices: list[str] = []
+        try:
+            await asyncio.wait_for(collect(), timeout=SEARCH_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            warning = f"Search timed out after {SEARCH_TIMEOUT_SECONDS}s. Narrow path or glob and retry"
+            if not matches:
+                raise RuntimeError(warning) from None
+            details["timedOut"] = True
+            notices.append("Partial results only. " + warning)
 
         if not matches:
             return ToolExecutionResult(content=[TextContent(text="No matches found")])
@@ -94,8 +110,6 @@ class GrepTool:
 
         truncation = truncate_text("\n".join(output), max_lines=sys.maxsize)
         text = truncation.content
-        details: dict[str, JsonValue] = {}
-        notices: list[str] = []
         if len(matches) >= args.limit:
             details["matchLimitReached"] = args.limit
             notices.append(f"{args.limit} matches limit reached. Refine the pattern or increase limit")

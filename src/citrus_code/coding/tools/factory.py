@@ -17,7 +17,7 @@ from .read import ReadTool
 from .write import WriteTool
 
 
-DEFAULT_CODING_TOOLS = ("read", "bash", "edit", "write")
+DEFAULT_CODING_TOOLS = ("read", "bash", "edit", "write", "grep", "find", "ls")
 READ_ONLY_TOOLS = ("read", "grep", "find", "ls")
 
 ALL_TOOL_NAMES = ("read", "bash", "powershell", "edit", "write", "grep", "find", "ls")

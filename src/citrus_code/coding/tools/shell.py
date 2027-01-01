@@ -7,8 +7,9 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from ...agent.types import ToolExecutionResult
 from ...ai.types import TextContent, ToolDefinition
+from ..session.shell_effect import ShellJournal
 from .local_shell import LocalShellOperations
-from .operations import ShellOperations
+from .operations import ShellOperations, ShellResult
 from .truncate import DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncate_text
 
 
@@ -34,6 +35,9 @@ class ShellTool:
         self._cwd = cwd
         self._shell_path = shell_path
         self._ops = LocalShellOperations() if operations is None else operations
+        self.journal: Optional[ShellJournal] = None
+        self.output_path: Optional[Path] = None
+        self.last_result: Optional[ShellResult] = None
         language = "PowerShell" if self.name == "powershell" else "Bash"
         self.description = (
             f"Execute a {language} command in the working directory. Returns stdout "
@@ -43,7 +47,7 @@ class ShellTool:
         if self.name == "powershell":
             self.description += (
                 " Commands run in a fresh session; variables and cd do not persist. "
-                "Use Windows PowerShell 5.1-compatible syntax: no Bash heredocs, && or ||. "
+                "Do not use Bash heredocs. "
                 "Backslash does not escape quotes in PowerShell; use single-quoted literals "
                 "or a PowerShell here-string. For complex Python/JavaScript, write a script "
                 "file first, then execute it instead of nesting code inside -c/-e."
@@ -61,21 +65,31 @@ class ShellTool:
         tool_call_id: str,
         arguments: dict[str, JsonValue],
     ) -> ToolExecutionResult:
+        journal, self.journal = self.journal, None
+        if type(self._ops) is not LocalShellOperations:
+            journal = None
         args = ShellArguments.model_validate(arguments)
         output_path: Optional[Path] = None
         keep_output = False
         try:
             # A file sink bounds memory and avoids inherited pipe handles keeping
             # a completed foreground shell blocked on stdout/stderr drainage.
-            with tempfile.NamedTemporaryFile(
-                prefix=f"citrus-code-{self.name}-", suffix=".log", delete=False
-            ) as output:
+            prefix = f"citrus-code-{self.name}-"
+            if journal:
+                prefix += journal.key + "-"
+            with tempfile.NamedTemporaryFile(prefix=prefix, suffix=".log", delete=False) as output:
                 output_path = Path(output.name)
+                self.output_path = output_path
+                if journal:
+                    journal.prepare(self.name, output_path)
                 result = await self._ops.execute(
                     args.command, self._cwd,
                     shell="powershell" if self.name == "powershell" else "bash",
                     shell_path=self._shell_path, timeout=args.timeout, output=output.file,
                 )
+                self.last_result = result
+                if journal:
+                    journal.finish(result.exit_code, result.timed_out)
 
             format_task = asyncio.create_task(asyncio.to_thread(self._format_output, output_path))
             try:
@@ -86,9 +100,12 @@ class ShellTool:
                 raise
             keep_output = details.get("fullOutputPath") == str(output_path)
             if result.timed_out:
+                duration = f" after {args.timeout:g} seconds" if args.timeout is not None else ""
                 raise RuntimeError(
-                    f"{text}\n\nCommand timed out after {args.timeout} seconds"
-                    f"\nShell: {result.shell}"
+                    f"Command timed out{duration}"
+                    "\nCheck for partial effects before retrying. Narrow searches or use grep/find. "
+                    "For long jobs, use background execution when available."
+                    f"\nShell: {result.shell}\n\n{text}"
                 )
             if result.exit_code != 0:
                 raise RuntimeError(f"{text}\n\nCommand exited with code {result.exit_code}\nShell: {result.shell}")
@@ -96,7 +113,9 @@ class ShellTool:
             details["shell"] = result.shell
             return ToolExecutionResult(content=[TextContent(text=text)], details=details)
         finally:
-            if output_path is not None and not keep_output:
+            if journal:
+                journal.retain_output = keep_output
+            elif output_path is not None and not keep_output:
                 output_path.unlink(missing_ok=True)
 
     def _format_output(self, path: Path) -> tuple[str, dict[str, JsonValue]]:
