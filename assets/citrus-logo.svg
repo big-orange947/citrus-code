@@ -1,9 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192" role="img" aria-labelledby="title desc" shape-rendering="crispEdges">
   <title id="title">Citrus Code</title>
-  <desc id="desc">The terminal's pixel orange mascot, with a green leaf and two dark eyes.</desc>
-  <g transform="translate(8 32) scale(16)">
-    <path fill="#8ea76c" d="M7 0h3v1H7z M6 1h2v1H6z"/>
-    <path fill="#d79570" d="M2 2h8v1H2z M1 3h2v2H1z M4 3h4v2H4z M9 3h2v2H9z M1 5h10v1H1z M2 6h8v1H2z M3 7h6v1H3z"/>
-    <path fill="#1b1b18" d="M3 3h1v2H3z M8 3h1v2H8z"/>
+  <desc id="desc">Citrus Code pixel mandarin with a green leaf and two dark eyes.</desc>
+  <g transform="scale(12)">
+    <path fill="#ff9224" d="M5 4h6v1h2v1h1v2h1v4h-1v2h-1v1h-2v1H5v-1H3v-1H2v-2H1V8h1V6h1V5h2z"/>
+    <path fill="#eb671c" d="M14 10h1v2h-1v2h-1v1h-2v1H5v-1h4v-1h2v-1h2v-2h1z"/>
+    <path fill="#ffce63" d="M4 6h2v1H4z M3 7h1v1H3z"/>
+    <path fill="#25201b" d="M4 8h2v3H4z M10 8h2v3h-2z"/>
+    <path fill="#638836" d="M7 3h2v1H8v1H7z"/>
+    <path fill="#94bc48" d="M13 0h2v2h-1v1h-2v1H9V2h1V1h3z"/>
+    <path fill="#75a53f" d="M9 3h2V2h2V1h2v1h-1v1h-2v1H9z"/>
   </g>
 </svg>
