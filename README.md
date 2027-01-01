@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/big-orange947/citrus-code/main/assets/citrus-logo.png" width="124" height="124" alt="Citrus Code 像素柑橘">
+  <img src="https://raw.githubusercontent.com/big-orange947/citrus-code/main/assets/citrus-logo.png" width="160" height="160" alt="Citrus Code 像素柑橘">
 </p>
 
 <h1 align="center">Citrus Code</h1>
